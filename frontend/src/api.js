@@ -47,6 +47,8 @@ export async function request(path, options = {}) {
 }
 
 export const post = (body) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const put = (body) => ({ ...post(body), method: 'PUT' });
+export const patch = (body) => ({ ...post(body), method: 'PATCH' });
 
 export function postForm(path, fields) {
   const body = new FormData();

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="{{ lang }}"><head><meta charset="utf-8"><title>Look-ahead plan</title>{% include "_style.html" %}</head>
+<body>
+{% for section in sections %}
+<section class="page">
+  <div class="head">
+    <div>
+      <div class="brand">InfraSight AI</div>
+      <h1>{{ L('lookahead') }}</h1>
+      <div class="project">{{ project }}</div>
+    </div>
+    <div class="right small">Generated {{ generated }}</div>
+  </div>
+
+  <table class="info">
+    <tr><th>{{ L('engineer') }}</th><td><strong>{{ section.engineer }}</strong></td>
+        <th>{{ L('dates') }}</th><td><strong>{{ start | short_date }} – {{ end | short_date }}</strong></td></tr>
+    <tr><th>{{ L('plan') }}</th><td colspan="3">{{ plan_title }}{% if plan_id %} (#{{ plan_id }}){% endif %}</td></tr>
+  </table>
+
+  {% if section.days %}
+  <table style="margin-top: 8px">
+    <thead><tr>
+      <th>{{ L('id') }}</th><th>{{ L('work_item') }}</th><th class="num">{{ L('target') }}</th>
+      <th class="num">{{ L('by_end_of_day') }}</th><th>{{ L('day') }}</th><th>{{ L('notes') }}</th>
+    </tr></thead>
+    <tbody>
+    {% for day, tasks in section.days %}
+      <tr class="day-head"><td colspan="6">{{ day | long_date }}</td></tr>
+      {% for t in tasks %}
+      <tr>
+        <td class="id">{{ t.activity_id }}</td><td>{{ t.activity_name }}</td>
+        <td class="num"><strong>{{ t.target | amount(t.unit) }}</strong></td>
+        <td class="num">{{ t.cumulative_target | amount(t.unit) }}</td>
+        <td class="num">{{ t.day_number }}/{{ t.days_total }}</td>
+        <td>{{ t.notes }}</td>
+      </tr>
+      {% endfor %}
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty" style="margin-top: 8px">{{ L('no_tasks') }}</div>
+  {% endif %}
+  <div class="foot"><div>{{ L('submit_hint') }}</div><div></div></div>
+</section>
+{% endfor %}
+</body></html>

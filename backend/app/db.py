@@ -69,6 +69,12 @@ class Report(Base):
     # Cumulative quantity behind the progress value (in the activity's unit), when reported by quantity.
     quantity_done: Mapped[Optional[float]] = mapped_column(nullable=True)
     quantity_unit: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    # Day-plan verification (engineer daily reports are checked against that day's planned task)
+    plan_task_id: Mapped[Optional[int]] = mapped_column(nullable=True)
+    plan_verdict: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # met|ahead|partial|no_progress|unplanned
+    plan_target: Mapped[Optional[float]] = mapped_column(nullable=True)
+    plan_done: Mapped[Optional[float]] = mapped_column(nullable=True)
+    plan_unit: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
 
 class Audit(Base):
@@ -90,7 +96,10 @@ class AnalysisJob(Base):
     stored_path: Mapped[str]
     instruction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     mode: Mapped[str] = mapped_column(String(20), default="auto")
-    purpose: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default="report")  # report | plan
+    # report | plan (site drawing) | dpr (detailed project report) | status (site progress report) | daily (engineer day report)
+    purpose: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default="report")
+    work_date: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # plan day a daily report belongs to
+    options_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)     # e.g. DPR start date / working days
     status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|running|done|failed
     stage: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     method: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)  # text|ocr|vision
@@ -123,6 +132,48 @@ class BaselineVersion(Base):
     removed: Mapped[int] = mapped_column(default=0)
     imported_by: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     imported_at: Mapped[str] = mapped_column(String(32), default=utcnow)
+
+
+class WorkPlan(Base):
+    """A day-wise work plan: built from a Detailed Project Report (baseline) or from current progress (replan).
+    draft -> approved (by a manager) -> superseded (by a later approved plan)."""
+    __tablename__ = "work_plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))                       # baseline | replan
+    status: Mapped[str] = mapped_column(String(20), default="draft")    # draft | approved | superseded | discarded
+    title: Mapped[str]
+    source: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    job_id: Mapped[Optional[int]] = mapped_column(nullable=True)
+    based_on: Mapped[Optional[int]] = mapped_column(nullable=True)
+    start_date: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    finish_date: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    days_per_week: Mapped[int] = mapped_column(default=6)
+    items_json: Mapped[str] = mapped_column(Text)
+    risk_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    notes_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_by: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), default=utcnow)
+    approved_by: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    approved_at: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+
+
+class PlanTask(Base):
+    """One activity's target for one working day."""
+    __tablename__ = "plan_tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("work_plans.id"), index=True)
+    work_date: Mapped[str] = mapped_column(String(10), index=True)
+    activity_id: Mapped[str] = mapped_column(String(50))
+    activity_name: Mapped[str]
+    unit: Mapped[str] = mapped_column(String(20))                       # the activity's unit, or "%" without a quantity
+    target: Mapped[float]                                               # to do on this day
+    cumulative_target: Mapped[float]                                    # done by the end of this day
+    cumulative_percent: Mapped[float]
+    day_number: Mapped[int]
+    days_total: Mapped[int]
+    assignee: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="planned")  # planned | superseded
+    carried_over: Mapped[Optional[bool]] = mapped_column(nullable=True)
 
 
 class Prediction(Base):
@@ -192,6 +243,11 @@ VIEWS = {
                p.delay_probability, p.expected_delay_days, p.downstream_count, p.risk_score, p.risk_level,
                p.model_version, p.computed_at
         FROM predictions p JOIN activities a ON a.id = p.activity_id""",
+    "v_day_plan": """
+        SELECT t.work_date, t.activity_id, t.activity_name, t.target, t.unit, t.cumulative_target, t.cumulative_percent,
+               t.day_number, t.days_total, t.assignee, t.status AS task_status, t.carried_over,
+               p.id AS plan_id, p.kind AS plan_kind, p.status AS plan_status
+        FROM plan_tasks t JOIN work_plans p ON p.id = t.plan_id""",
 }
 
 

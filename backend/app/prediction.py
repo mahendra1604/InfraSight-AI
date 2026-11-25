@@ -37,8 +37,16 @@ MODEL_NAME = "delay-xgb-synthetic"
 DELAY_THRESHOLD_DAYS = 2.0
 
 
+DEMO_AS_OF = "2026-10-01"
+
+
 def as_of_date() -> date:
-    return date.fromisoformat(os.getenv("PROJECT_AS_OF", "2026-10-01"))
+    """PROJECT_AS_OF if set; today once a manager has approved a day-wise plan; otherwise the demo date."""
+    if os.getenv("PROJECT_AS_OF"):
+        return date.fromisoformat(os.environ["PROJECT_AS_OF"])
+    from app import planning   # late import: planning -> db, no cycle
+
+    return planning.today() if planning.live() else date.fromisoformat(DEMO_AS_OF)
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="{{ lang }}"><head><meta charset="utf-8"><title>Day sheet</title>{% include "_style.html" %}</head>
+<body>
+{% for sheet in sheets %}
+<section class="page">
+  <div class="head">
+    <div>
+      <div class="brand">InfraSight AI</div>
+      <h1>{{ L('day_sheet') }}</h1>
+      <div class="project">{{ project }}</div>
+    </div>
+    <div class="right">
+      <div class="code">{{ sheet.code }}</div>
+      <div class="small">{{ L('sheet_code') }}</div>
+    </div>
+  </div>
+
+  <table class="info">
+    <tr><th>{{ L('date') }}</th><td><strong>{{ sheet.date | long_date }}</strong></td>
+        <th>{{ L('engineer') }}</th><td><strong>{{ sheet.engineer }}</strong></td></tr>
+    <tr><th>{{ L('plan') }}</th><td>{{ sheet.plan_title }}{% if sheet.plan_id %} (#{{ sheet.plan_id }}){% endif %}</td>
+        <th>{{ L('approved_by') }}</th><td>{{ sheet.approved }}</td></tr>
+  </table>
+
+  <h2>DAY SHEET · {{ sheet.date | long_date }}</h2>
+  {% if sheet.tasks %}
+  <table>
+    <thead><tr>
+      <th>{{ L('id') }}</th><th>{{ L('work_item') }}</th><th class="num">{{ L('today_target') }}</th>
+      <th class="num">{{ L('by_end_of_day') }}</th><th>{{ L('day') }}</th>
+      <th>{{ L('done_today') }}</th><th>{{ L('remarks') }}</th>
+    </tr></thead>
+    <tbody>
+    {% for t in sheet.tasks %}
+      <tr>
+        <td class="id">{{ t.activity_id }}</td>
+        <td>{{ t.activity_name }}{% if t.carried_over %}<span class="flag">carried over</span>{% endif %}</td>
+        <td class="num"><strong>{{ t.target | amount(t.unit) }}</strong></td>
+        <td class="num">{{ t.cumulative_target | amount(t.unit) }}{% if t.unit != '%' %}<br><span class="small">{{ t.cumulative_percent | amount('%') }}</span>{% endif %}</td>
+        <td class="num">{{ t.day_number }}/{{ t.days_total }}</td>
+        <td class="fill"></td>
+        <td class="fill"></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="small">{{ L('write_clearly') }}</p>
+  {% else %}
+  <div class="empty">{{ L('no_tasks') }}</div>
+  {% endif %}
+
+  {% if sheet.watch_outs %}
+  <h2>{{ L('watch_outs') }}</h2>
+  <ul>{% for w in sheet.watch_outs %}<li>{{ w }}</li>{% endfor %}</ul>
+  {% endif %}
+
+  {% if sheet.next_days %}
+  <h2>{{ L('next_days') }}</h2>
+  <ul>{% for d, items in sheet.next_days %}<li><strong>{{ d | short_date }}</strong>: {{ items }}</li>{% endfor %}</ul>
+  {% endif %}
+
+  <div class="two">
+    <div><h2>{{ L('issues') }}</h2><div class="lines"></div></div>
+    <div><h2>{{ L('resources') }}</h2><div class="lines"></div></div>
+  </div>
+
+  <div class="sign">
+    <div>{{ L('engineer_signature') }}</div>
+    <div>{{ L('manager_signature') }}</div>
+  </div>
+
+  <div class="foot">
+    <div>{{ L('submit_hint') }}</div>
+    <div class="right">{{ sheet.code }}<br>Generated {{ generated }}</div>
+  </div>
+</section>
+{% endfor %}
+</body></html>

@@ -10,6 +10,7 @@ import json
 import logging
 import mimetypes
 import os
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -20,17 +21,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
-from app import analysis, db, documents, exporting, pipeline, prediction, quantities, schedules, site_model
+from app import analysis, db, documents, exporting, pipeline, plan_pdf, planning, prediction, quantities, schedules, site_model
 from app.auth import CurrentUser, authenticate, create_token, current_user, require
 from app.config import settings
-from app.db import Activity, AnalysisJob, Audit, BaselineVersion, Prediction, Report, utcnow
+from app.db import Activity, AnalysisJob, Audit, BaselineVersion, PlanTask, Prediction, Report, User, utcnow
 from app.matching import backend_name
 from app.qwen_service import QwenBadOutput, QwenTimeout, QwenUnavailable, analyse_image
 from app.qwen_service import status as qwen_status
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-VERSION = "0.3.0"
+VERSION = "0.5.0"
 
 
 @asynccontextmanager
@@ -42,7 +43,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="InfraSight AI", version=VERSION, lifespan=lifespan,
               description="Infrastructure progress monitoring: local LLM extraction, semantic matching, "
                           "dependency analysis and delay-risk prediction. AI output always requires human review.")
-app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST"],
+app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                    allow_headers=["Content-Type", "Authorization"])
 
 viewer = Depends(require("viewer"))
@@ -116,8 +117,11 @@ async def analyse_uploaded_image(file: UploadFile = File(...), instruction: str 
 # ---------------------------------------------------------------------------
 @app.get("/api/project", dependencies=[viewer])
 def project():
-    return {"id": "demo", "name": "Riverside Infrastructure", "mode": "demo", "as_of": prediction.as_of_date().isoformat(),
-            "description": f"Synthetic construction project · baseline as of {prediction.as_of_date():%d %B %Y}"}
+    as_of, live = prediction.as_of_date(), planning.live()
+    name = planning.project_name() or "Riverside Infrastructure"
+    return {"id": "demo", "name": name, "mode": "live" if live else "demo", "as_of": as_of.isoformat(),
+            "description": (f"Day-wise plan approved · progress as of {as_of:%d %B %Y}" if live
+                            else f"Synthetic construction project · baseline as of {as_of:%d %B %Y}")}
 
 
 def _activity_dict(a: Activity) -> dict:
@@ -129,8 +133,14 @@ def _activity_dict(a: Activity) -> dict:
 
 
 def _activities() -> list[Activity]:
+    """Activities with planned % taken from the approved baseline day plan (shown only, never saved)."""
     with db.session() as s:
-        return list(s.scalars(select(Activity).order_by(Activity.id)))
+        acts = list(s.scalars(select(Activity).order_by(Activity.id)))
+    planned = planning.planned_percent(prediction.as_of_date())
+    for a in acts:
+        if a.id in planned:
+            a.planned = planned[a.id]
+    return acts
 
 
 @app.get("/api/activities", dependencies=[viewer])
@@ -154,7 +164,9 @@ def _report_dict(r: Report) -> dict:
             "match_status": r.match_status, "candidates": json.loads(r.candidates_json) if r.candidates_json else [],
             "model": r.model, "job_id": r.job_id, "evidence_page": r.evidence_page, "needs_review": r.needs_review,
             "warnings": json.loads(r.warnings_json) if r.warnings_json else [], "created_at": r.created_at,
-            "quantity_done": r.quantity_done, "quantity_unit": r.quantity_unit}
+            "quantity_done": r.quantity_done, "quantity_unit": r.quantity_unit,
+            "plan": {"task_id": r.plan_task_id, "verdict": r.plan_verdict, "target": r.plan_target, "done": r.plan_done,
+                     "unit": r.plan_unit, "label": planning.VERDICT_LABEL.get(r.plan_verdict)} if r.plan_verdict else None}
 
 
 @app.get("/api/reports", dependencies=[viewer])
@@ -238,6 +250,21 @@ class Decision(BaseModel):
     note: Optional[str] = Field(default=None, max_length=1000)
 
 
+def _model_risk() -> dict[str, dict]:
+    try:
+        return {p["activity_id"]: p for p in compute_predictions()["predictions"]}
+    except Exception:  # risk is optional context for a plan, never a reason to fail
+        return {}
+
+
+def _after_plan_review(user: CurrentUser) -> Optional[dict]:
+    """Confirmed day reports may leave progress off the plan: then a draft re-plan is prepared for the manager."""
+    try:
+        return planning.after_review(user.username, _model_risk())
+    except planning.PlanError as exc:
+        return {"deviations": [], "plan": None, "message": f"Re-plan not possible: {exc}"}
+
+
 @app.post("/api/reports/{report_id}/review")
 def review(report_id: int, body: Decision, user: CurrentUser = Depends(require("manager"))):
     with db.session() as s:
@@ -246,39 +273,84 @@ def review(report_id: int, body: Decision, user: CurrentUser = Depends(require("
             raise HTTPException(404, "Report not found")
         if report.status != "pending":
             raise HTTPException(409, "Report already reviewed")
-        corrections = []
-        if body.activity_id and body.activity_id != report.activity_id:
-            if not s.get(Activity, body.activity_id):
-                raise HTTPException(404, "Activity not found")
-            corrections.append(f"activity {report.activity_id}→{body.activity_id}")
-            report.activity_id = body.activity_id
-        if body.progress is not None and body.progress != report.progress:
-            corrections.append(f"progress {report.progress}%→{body.progress}%")
-            report.progress = body.progress
-        if body.action == "approve":
-            latest = s.scalar(select(Report).where(Report.activity_id == report.activity_id, Report.status == "approved")
-                              .order_by(Report.reporting_date.desc()).limit(1))
-            if latest and report.reporting_date < latest.reporting_date:
-                raise HTTPException(409, "A newer approved report exists; historical corrections are not supported yet")
-            activity = s.get(Activity, report.activity_id)
-            if report.progress < activity.actual:
-                raise HTTPException(409, "Cumulative progress cannot decrease")
-            activity.actual = report.progress
-            s.execute(Prediction.__table__.delete())  # predictions are stale once progress changes
-        report.status = "approved" if body.action == "approve" else "rejected"
-        details = [f"{user.display_name} ({user.role})", f"activity {report.activity_id}", f"cumulative progress {report.progress}%",
-                   f"source {report.source}"]
-        if report.model:
-            details.append(f"model {report.model}")
-        if report.match_status and report.match_status != "manual":
-            details.append(f"match {report.match_status} via {report.match_method}, score {report.match_score}")
-        if corrections:
-            details.append("corrected: " + ", ".join(corrections))
-        if body.note:
-            details.append(f"note: {body.note}")
-        s.add(Audit(report_id=report.id, action=body.action, details="; ".join(details), actor=user.username, created_at=utcnow()))
+        corrections = _apply_decision(s, report, body, user)
+        linked = report.plan_verdict is not None   # a day-report item (planned or unplanned work)
+        status = report.status
         s.commit()
-        return {"status": report.status, "corrections": corrections}
+    return {"status": status, "corrections": corrections, "replan": _after_plan_review(user) if linked else None}
+
+
+class BatchDecision(BaseModel):
+    job_id: Optional[int] = None
+    report_ids: Optional[list[int]] = Field(default=None, max_length=500)
+    only_matching: bool = Field(default=True, description="Only reports whose plan check is 'met' or 'ahead' and need no review")
+
+
+@app.post("/api/reports/approve-batch")
+def approve_batch(body: BatchDecision, user: CurrentUser = Depends(require("manager"))):
+    """Approve many pending reports at once (e.g. every day-report item that matches the plan)."""
+    approved, skipped = [], []
+    with db.session() as s:
+        query = select(Report).where(Report.status == "pending")
+        if body.job_id:
+            query = query.where(Report.job_id == body.job_id)
+        if body.report_ids:
+            query = query.where(Report.id.in_(body.report_ids))
+        if body.only_matching:
+            query = query.where(Report.plan_verdict.in_(["met", "ahead"]))
+        for report in s.scalars(query.order_by(Report.reporting_date, Report.id)):
+            if body.only_matching and report.needs_review:
+                skipped.append({"report_id": report.id, "reason": "Flagged for a closer look; review it individually"})
+                continue
+            try:   # without corrections, every check runs before anything is changed
+                _apply_decision(s, report, Decision(action="approve", note="approved in a batch"), user)
+                approved.append(report.id)
+            except HTTPException as exc:
+                skipped.append({"report_id": report.id, "reason": exc.detail})
+        s.commit()
+    linked = bool(approved) and planning.live()
+    return {"approved": approved, "skipped": skipped, "replan": _after_plan_review(user) if linked else None,
+            "message": f"Approved {len(approved)} report(s)" + (f"; {len(skipped)} need individual review." if skipped else ".")}
+
+
+def _apply_decision(s, report: Report, body: Decision, user: CurrentUser) -> list[str]:
+    """Apply an approve/reject decision inside an open session (the caller commits)."""
+    corrections = []
+    if body.activity_id and body.activity_id != report.activity_id:
+        if not s.get(Activity, body.activity_id):
+            raise HTTPException(404, "Activity not found")
+        corrections.append(f"activity {report.activity_id}→{body.activity_id}")
+        report.activity_id = body.activity_id
+    if body.progress is not None and body.progress != report.progress:
+        corrections.append(f"progress {report.progress}%→{body.progress}%")
+        report.progress = body.progress
+    if body.action == "approve":
+        latest = s.scalar(select(Report).where(Report.activity_id == report.activity_id, Report.status == "approved")
+                          .order_by(Report.reporting_date.desc()).limit(1))
+        if latest and report.reporting_date < latest.reporting_date:
+            raise HTTPException(409, "A newer approved report exists; historical corrections are not supported yet")
+        activity = s.get(Activity, report.activity_id)
+        if report.progress < activity.actual:
+            raise HTTPException(409, "Cumulative progress cannot decrease")
+        activity.actual = report.progress
+        s.execute(Prediction.__table__.delete())  # predictions are stale once progress changes
+    report.status = "approved" if body.action == "approve" else "rejected"
+    details = [f"{user.display_name} ({user.role})", f"activity {report.activity_id}", f"cumulative progress {report.progress}%",
+               f"source {report.source}"]
+    if report.model:
+        details.append(f"model {report.model}")
+    if report.match_status and report.match_status != "manual":
+        details.append(f"match {report.match_status} via {report.match_method}, score {report.match_score}")
+    if corrections:
+        details.append("corrected: " + ", ".join(corrections))
+    if report.plan_verdict:
+        details.append(f"plan check {report.plan_verdict}"
+                       + (f" ({quantities.fmt(report.plan_done)} of {quantities.fmt(report.plan_target)} {report.plan_unit})"
+                          if report.plan_target is not None and report.plan_done is not None else ""))
+    if body.note:
+        details.append(f"note: {body.note}")
+    s.add(Audit(report_id=report.id, action=body.action, details="; ".join(details), actor=user.username, created_at=utcnow()))
+    return corrections
 
 
 @app.get("/api/audit", dependencies=[viewer])
@@ -320,11 +392,12 @@ async def upload_report(background: BackgroundTasks, file: UploadFile = File(...
 
 
 @app.get("/api/jobs", dependencies=[viewer])
-def jobs(limit: int = Query(default=20, ge=1, le=100), purpose: Optional[Literal["report", "plan"]] = None):
+def jobs(limit: int = Query(default=20, ge=1, le=100),
+         purpose: Optional[Literal["report", "plan", "dpr", "status", "daily"]] = None):
     with db.session() as s:
         query = select(AnalysisJob).order_by(AnalysisJob.id.desc()).limit(limit)
-        if purpose == "plan":
-            query = query.where(AnalysisJob.purpose == "plan")
+        if purpose in ("plan", "dpr", "status", "daily"):
+            query = query.where(AnalysisJob.purpose == purpose)
         elif purpose == "report":
             query = query.where((AnalysisJob.purpose == "report") | AnalysisJob.purpose.is_(None))
         return [{k: v for k, v in pipeline.job_to_dict(j).items() if k != "result"} for j in s.scalars(query)]
@@ -336,8 +409,8 @@ def jobs(limit: int = Query(default=20, ge=1, le=100), purpose: Optional[Literal
 @app.post("/api/plans/upload", status_code=202)
 async def upload_plan(background: BackgroundTasks, file: UploadFile = File(...), instruction: str = Form(default=""),
                       mode: Literal["vision", "text"] = Form(default="vision"), force: bool = Form(default=False),
-                      user: CurrentUser = Depends(require("engineer"))):
-    """Read the printed dimensions of a site plan / drawing (image or PDF) in the background."""
+                      user: CurrentUser = Depends(require("manager"))):
+    """Read the printed dimensions of a site plan / drawing (image or PDF) in the background (project setup: managers)."""
     data = await file.read(25_000_001)
     if len(data) > 25_000_000:
         raise HTTPException(413, "Files must be at most 25 MB")
@@ -563,3 +636,306 @@ def system_info():
     return {"version": VERSION, "matcher_backend": backend_name(), "text_model": settings.text_model,
             "vision_model": settings.vision_model, "num_ctx": settings.num_ctx, "timeout_s": settings.llm_timeout,
             "auth_enabled": settings.auth_enabled}
+
+
+# ---------------------------------------------------------------------------
+# Day-wise planning workflow
+#   manager uploads a DPR -> AI reads the work items -> draft day-wise plan + risk analysis
+#   -> manager edits, assigns engineers and approves -> engineers see "My day" and submit day reports
+#   -> AI reads each day report and checks it against that day's targets -> manager confirms
+#   -> if confirmed progress is off the plan, a draft re-plan is prepared for approval
+# ---------------------------------------------------------------------------
+async def _read_submission(file: Optional[UploadFile], text: str, text_name: str) -> tuple[bytes, str, Optional[str]]:
+    """A document upload, or text typed in the browser (stored as a .txt file so it follows the same pipeline)."""
+    if file is not None and file.filename:
+        data = await file.read(25_000_001)
+        if len(data) > 25_000_000:
+            raise HTTPException(413, "Files must be at most 25 MB")
+        if not data:
+            raise HTTPException(422, "The file is empty")
+        kind = documents.detect_kind(file.filename, file.content_type, data)
+        if kind == "schedule":
+            raise HTTPException(422, "This looks like a schedule (CSV/Excel). Use Schedule import instead.")
+        if kind == "unknown":
+            raise HTTPException(415, "Upload a .txt, .docx, .pdf or an image (PNG, JPEG, WebP, TIFF, BMP)")
+        return data, file.filename, file.content_type or mimetypes.guess_type(file.filename)[0]
+    text = (text or "").strip()
+    if not text:
+        raise HTTPException(422, "Attach a file or type the report")
+    if len(text) > 100_000:
+        raise HTTPException(413, "Typed reports must be at most 100,000 characters")
+    return text.encode("utf-8"), text_name, "text/plain"
+
+
+@app.post("/api/dpr/upload", status_code=202)
+async def upload_dpr(background: BackgroundTasks, kind: Literal["project", "progress"] = Form(...),
+                     file: Optional[UploadFile] = File(default=None), text: str = Form(default=""),
+                     start_date: Optional[date] = Form(default=None), days_per_week: int = Form(default=6, ge=5, le=7),
+                     report_date: Optional[date] = Form(default=None), instruction: str = Form(default=""),
+                     mode: Literal["auto", "text", "vision"] = Form(default="auto"), force: bool = Form(default=False),
+                     user: CurrentUser = Depends(require("manager"))):
+    """kind=project: a Detailed Project Report -> draft day-wise plan with risk analysis (GET /api/workplans).
+    kind=progress: a site daily progress report -> pending progress reports, checked against that day's plan."""
+    instruction = instruction.strip()[:2000]
+    if kind == "project":
+        data, filename, content_type = await _read_submission(file, text, "detailed-project-report.txt")
+        options = {"start_date": start_date.isoformat() if start_date else None, "days_per_week": days_per_week}
+        if force:
+            options["force_read"] = True   # also skips the "does not look like a DPR" check
+        if not force:
+            existing = pipeline.find_existing_job(hashlib.sha256(data).hexdigest(), instruction, mode, purpose="dpr")
+            if existing and existing.options_json == json.dumps(options):
+                return {**pipeline.job_to_dict(existing), "duplicate": True,
+                        "message": f"This DPR was already read with the same settings (analysis {existing.id}). "
+                                   "Send force=true to read it again."}
+        job = pipeline.create_job(data, filename, content_type, instruction, mode, user.username, purpose="dpr", options=options)
+        background.add_task(pipeline.run_dpr_job, job.id)
+    else:
+        day = report_date or planning.today()
+        data, filename, content_type = await _read_submission(file, text, f"site-progress-{day}.txt")
+        job = pipeline.create_job(data, filename, content_type, instruction, mode, user.username, purpose="status",
+                                  work_date=day.isoformat())
+        background.add_task(pipeline.run_job, job.id)
+    return {**pipeline.job_to_dict(job), "duplicate": False}
+
+
+def _plan_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except planning.PlanError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/workplans", dependencies=[viewer])
+def workplans():
+    return planning.list_plans()
+
+
+@app.get("/api/workplans/{plan_id}", dependencies=[viewer])
+def workplan(plan_id: int):
+    return _plan_call(planning.get_plan, plan_id)
+
+
+class PlanEdit(BaseModel):
+    items: list[dict] = Field(min_length=1, max_length=500)
+    start_date: Optional[date] = None
+    days_per_week: Optional[int] = Field(default=None, ge=5, le=7)
+
+
+@app.put("/api/workplans/{plan_id}")
+def edit_workplan(plan_id: int, body: PlanEdit, user: CurrentUser = Depends(require("manager"))):
+    """Edit a draft: names, quantities, durations, links, engineers, start date, working days. Tasks and risk are rebuilt."""
+    return _plan_call(planning.update_draft, plan_id, body.items, body.start_date.isoformat() if body.start_date else None,
+                      body.days_per_week, user.username)
+
+
+class PlanApproval(BaseModel):
+    replace_schedule: bool = Field(default=True, description="Baseline plans: replace the schedule (false = add to it)")
+    default_assignee: Optional[str] = Field(default=None, description="Engineer for tasks nobody is assigned to")
+
+
+@app.post("/api/workplans/{plan_id}/approve")
+def approve_workplan(plan_id: int, body: PlanApproval, user: CurrentUser = Depends(require("manager"))):
+    return _plan_call(planning.approve, plan_id, user.username, body.replace_schedule, body.default_assignee)
+
+
+@app.post("/api/workplans/{plan_id}/discard")
+def discard_workplan(plan_id: int, user: CurrentUser = Depends(require("manager"))):
+    _plan_call(planning.discard, plan_id, user.username)
+    return {"status": "discarded"}
+
+
+class PlanAssignment(BaseModel):
+    assignee: Optional[str] = Field(default=None, max_length=80)
+    activity_id: Optional[str] = Field(default=None, max_length=50, description="null = every activity")
+
+
+@app.post("/api/workplans/{plan_id}/assign")
+def assign_workplan(plan_id: int, body: PlanAssignment, user: CurrentUser = Depends(require("manager"))):
+    return _plan_call(planning.assign, plan_id, body.assignee, body.activity_id, user.username)
+
+
+class ReplanInput(BaseModel):
+    from_date: Optional[date] = None
+
+
+@app.post("/api/workplans/replan")
+def replan_workplan(body: ReplanInput, user: CurrentUser = Depends(require("manager"))):
+    """Draft a plan for the remaining work from approved progress (replaces an older draft re-plan)."""
+    plan = _plan_call(planning.replan, user.username, body.from_date, f"Re-plan requested by {user.display_name}", _model_risk())
+    if not plan:
+        raise HTTPException(409, "Every activity is complete; there is nothing left to plan.")
+    return plan
+
+
+@app.get("/api/workplans/{plan_id}/tasks.csv", dependencies=[viewer])
+def workplan_csv(plan_id: int):
+    plan = _plan_call(planning.get_plan, plan_id)
+    rows = [{k: t[k] for k in ("work_date", "activity_id", "activity_name", "target", "unit", "cumulative_target",
+                               "cumulative_percent", "day_number", "days_total", "assignee", "status", "carried_over")}
+            for t in plan["tasks"]]
+    return Response(exporting.to_csv(rows), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="day-plan-{plan_id}.csv"'})
+
+
+@app.get("/api/day")
+def day_plan(day: Optional[date] = Query(default=None, alias="date"), assignee: Optional[str] = None,
+             user: CurrentUser = Depends(require("viewer"))):
+    """One day's tasks. Engineers always see their own; managers and viewers can filter by engineer."""
+    who = user.username if user.role == "engineer" else assignee
+    return planning.day_view(day or planning.today(), who)
+
+
+def _pdf_response(build, filename: str, *args) -> Response:
+    try:
+        html = build(*args)
+        content = plan_pdf.html_to_pdf(html)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except plan_pdf.PdfUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return Response(content, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+PdfLanguage = Literal["en", "hi", "te"]
+
+
+@app.get("/api/day/sheet.pdf")
+def day_sheet_pdf(day: Optional[date] = Query(default=None, alias="date"), assignee: Optional[str] = None,
+                  lang: PdfLanguage = "en", user: CurrentUser = Depends(require("viewer"))):
+    """Printable day sheet with hand-fill columns. Engineers get their own; managers can print every engineer's
+    sheet for the day (one page each) by leaving `assignee` empty."""
+    who = user.username if user.role == "engineer" else assignee
+    day = day or planning.today()
+    return _pdf_response(plan_pdf.day_sheets_html, f"day-sheet-{day}{'-' + who if who else ''}.pdf", day, who, lang)
+
+
+@app.get("/api/day/lookahead.pdf")
+def lookahead_pdf(start: Optional[date] = Query(default=None, alias="from"), days: int = Query(default=7, ge=1, le=31),
+                  assignee: Optional[str] = None, lang: PdfLanguage = "en", user: CurrentUser = Depends(require("viewer"))):
+    who = user.username if user.role == "engineer" else assignee
+    start = start or planning.today()
+    return _pdf_response(plan_pdf.lookahead_html, f"look-ahead-{start}-{days}d{'-' + who if who else ''}.pdf",
+                         start, days, who, lang)
+
+
+@app.get("/api/workplans/{plan_id}/report.pdf", dependencies=[viewer])
+def workplan_pdf(plan_id: int, lang: PdfLanguage = "en"):
+    return _pdf_response(plan_pdf.plan_report_html, f"day-plan-{plan_id}.pdf", plan_id, lang)
+
+
+@app.post("/api/daily-reports", status_code=202)
+async def submit_daily_report(background: BackgroundTasks, file: Optional[UploadFile] = File(default=None),
+                              text: str = Form(default=""), work_date: Optional[date] = Form(default=None),
+                              mode: Literal["auto", "text", "vision"] = Form(default="auto"),
+                              user: CurrentUser = Depends(require("engineer"))):
+    """An engineer's report for one plan day (typed or uploaded). The model reads it without seeing the targets,
+    then the code checks each item against that day's plan."""
+    day = work_date or planning.today()
+    if day > planning.today():
+        raise HTTPException(422, "A day report cannot be for a future date")
+    data, filename, content_type = await _read_submission(file, text, f"day-report-{day}-{user.username}.txt")
+    job = pipeline.create_job(data, filename, content_type, "", mode, user.username, purpose="daily", work_date=day.isoformat())
+    background.add_task(pipeline.run_job, job.id)
+    return {**pipeline.job_to_dict(job), "duplicate": False}
+
+
+@app.get("/api/daily-reports")
+def daily_reports(limit: int = Query(default=30, ge=1, le=200), user: CurrentUser = Depends(require("engineer"))):
+    """Day reports with their plan check. Engineers see their own; managers see everyone's."""
+    with db.session() as s:
+        query = select(AnalysisJob).where(AnalysisJob.purpose == "daily").order_by(AnalysisJob.id.desc()).limit(limit)
+        if user.role == "engineer":
+            query = query.where(AnalysisJob.created_by == user.username)
+        out = []
+        for job in s.scalars(query):
+            data = pipeline.job_to_dict(job)
+            result = data.pop("result") or {}
+            ids = [c["report_id"] for c in result.get("created_reports", []) if c.get("report_id")]
+            statuses = dict(Counter(s.scalars(select(Report.status).where(Report.id.in_(ids))))) if ids else {}
+            out.append({**data, "verification": result.get("verification"), "report_status": statuses,
+                        "created": len(ids), "skipped": len(result.get("skipped", []))})
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Users (admin). Managers can list users to assign engineers.
+# ---------------------------------------------------------------------------
+class UserInput(BaseModel):
+    username: str = Field(pattern=r"^[a-z0-9._-]{3,40}$", description="lower-case letters, digits, . _ -")
+    display_name: str = Field(min_length=1, max_length=80)
+    role: Literal["viewer", "engineer", "manager", "admin"]
+    password: str = Field(min_length=6, max_length=200)
+
+
+class UserUpdate(BaseModel):
+    display_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    role: Optional[Literal["viewer", "engineer", "manager", "admin"]] = None
+    password: Optional[str] = Field(default=None, min_length=6, max_length=200)
+
+
+def _user_dict(u: User) -> dict:
+    return {"username": u.username, "display_name": u.display_name, "role": u.role}
+
+
+@app.get("/api/users", dependencies=[Depends(require("manager"))])
+def users():
+    with db.session() as s:
+        return [_user_dict(u) for u in s.scalars(select(User).order_by(User.role, User.username))]
+
+
+@app.post("/api/users", status_code=201)
+def create_user(body: UserInput, user: CurrentUser = Depends(require("admin"))):
+    with db.session() as s:
+        if s.scalar(select(User.id).where(User.username == body.username)):
+            raise HTTPException(409, "That username is taken")
+        created = User(username=body.username, display_name=body.display_name.strip(), role=body.role,
+                       password_hash=db.hash_password(body.password))
+        s.add(created)
+        s.add(Audit(report_id=0, action="user_create", actor=user.username, created_at=utcnow(),
+                    details=f"{user.display_name} created {body.username} ({body.role})"))
+        s.commit()
+        return _user_dict(created)
+
+
+@app.patch("/api/users/{username}")
+def update_user(username: str, body: UserUpdate, user: CurrentUser = Depends(require("admin"))):
+    with db.session() as s:
+        target = s.scalar(select(User).where(User.username == username))
+        if not target:
+            raise HTTPException(404, "User not found")
+        if username == user.username and body.role and body.role != "admin":
+            raise HTTPException(422, "You cannot remove your own admin role")
+        changes = []
+        if body.display_name:
+            target.display_name = body.display_name.strip()
+            changes.append("name")
+        if body.role and body.role != target.role:
+            changes.append(f"role {target.role}→{body.role}")
+            target.role = body.role
+        if body.password:
+            target.password_hash = db.hash_password(body.password)
+            changes.append("password reset")
+        s.add(Audit(report_id=0, action="user_update", actor=user.username, created_at=utcnow(),
+                    details=f"{user.display_name} updated {username}: {', '.join(changes) or 'no change'}"))
+        s.commit()
+        return {**_user_dict(target), "note": "The new role applies immediately." if body.role else None}
+
+
+@app.delete("/api/users/{username}")
+def delete_user(username: str, user: CurrentUser = Depends(require("admin"))):
+    if username == user.username:
+        raise HTTPException(422, "You cannot delete your own account")
+    with db.session() as s:
+        target = s.scalar(select(User).where(User.username == username))
+        if not target:
+            raise HTTPException(404, "User not found")
+        freed = (s.query(PlanTask).filter(PlanTask.assignee == username, PlanTask.work_date >= planning.today().isoformat())
+                 .update({PlanTask.assignee: None}, synchronize_session=False))
+        s.delete(target)
+        s.add(Audit(report_id=0, action="user_delete", actor=user.username, created_at=utcnow(),
+                    details=f"{user.display_name} deleted {username}; {freed} upcoming task(s) unassigned"))
+        s.commit()
+    return {"deleted": username, "unassigned_tasks": freed}

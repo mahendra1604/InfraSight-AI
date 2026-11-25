@@ -88,6 +88,25 @@ class Settings:
     def max_chunks(self) -> int:
         return int(os.getenv("MAX_CHUNKS", "8"))
 
+    # --- Detailed Project Reports ------------------------------------------
+    # A dense BOQ section lists many items, and every item is a JSON object in the answer: smaller sections and a
+    # larger output budget keep each answer complete (measured: 6,000-character NHIDCL sections were cut off at 2,048).
+    @property
+    def dpr_chunk_chars(self) -> int:
+        return int(os.getenv("DPR_CHUNK_CHARS", "3500"))
+
+    @property
+    def dpr_max_chunks(self) -> int:
+        return int(os.getenv("DPR_MAX_CHUNKS", "12"))
+
+    @property
+    def dpr_num_predict(self) -> int:
+        return int(os.getenv("DPR_NUM_PREDICT", "4096"))
+
+    @property
+    def dpr_timeout(self) -> float:
+        return float(os.getenv("DPR_TIMEOUT", "1200"))
+
     # --- Matching ----------------------------------------------------------
     @property
     def matcher_backend(self) -> str:

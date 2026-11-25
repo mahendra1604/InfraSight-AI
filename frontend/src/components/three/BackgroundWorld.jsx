@@ -16,6 +16,11 @@ const PRESETS = {
   'Delay risk': [[64, 40, -92], [0, 0, 0]],
   Schedule: [[-132, 14, 6], [50, 8, 0]],
   'Audit trail': [[42, 112, 112], [0, 0, 0]],
+  'My day': [[-58, 26, 74], [6, 4, 0]],
+  'My reports': [[-30, 70, 96], [0, 0, 0]],
+  'Project DPR': [[0, 118, 64], [0, 0, -4]],
+  'Day plans': [[110, 30, 30], [10, 6, 0]],
+  Users: [[-90, 60, -70], [0, 0, 0]],
 };
 const TOUR = ['Overview', 'Report review', 'Activities', 'Delay risk', 'Dependencies', 'Schedule', 'Site plans'];
 

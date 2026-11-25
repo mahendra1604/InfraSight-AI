@@ -1,11 +1,18 @@
 import React, { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertTriangle, Bot, Check, X } from 'lucide-react';
+import { AlertTriangle, Bot, Check, CheckCheck, ChevronRight, X } from 'lucide-react';
 import { can, post, request } from '../api';
 import { useUi } from '../ui';
-import { MatchPill } from './Analyse';
+import { MatchPill, qty, VerdictPill } from './Analyse';
 
-function ReportCard({ report, activities, user, busy, run }) {
+function PlanCheck({ plan }) {
+  if (!plan) return null;
+  if (plan.verdict === 'unplanned') return <p className="plan-check"><VerdictPill verdict="unplanned"/> This work was not in the day's plan for this engineer.</p>;
+  return <p className="plan-check"><VerdictPill verdict={plan.verdict}/> Planned {qty(plan.target, plan.unit)} for the day · reported {qty(plan.done, plan.unit)}
+    {plan.target ? ` (${Math.round((plan.done / plan.target) * 100)}%)` : ''}</p>;
+}
+
+function ReportCard({ report, activities, user, busy, run, onReplan }) {
   const { setFocus } = useUi();
   const [activityId, setActivityId] = useState(report.activity_id);
   const [progress, setProgress] = useState(report.progress);
@@ -21,7 +28,8 @@ function ReportCard({ report, activities, user, busy, run }) {
     if (activityId !== report.activity_id) body.activity_id = activityId;
     if (Number(progress) !== report.progress) body.progress = Number(progress);
     if (note.trim()) body.note = note.trim();
-    run(() => request(`/reports/${report.id}/review`, post(body)), action === 'approve' ? 'Progress approved and recorded in the audit trail.' : 'Report rejected.');
+    run(async () => { const r = await request(`/reports/${report.id}/review`, post(body)); onReplan(r.replan); },
+      action === 'approve' ? 'Progress approved and recorded in the audit trail.' : 'Report rejected.');
   }
 
   return <motion.article layout className={`report ${report.needs_review ? 'flagged' : ''}`} initial={{ opacity: 0, y: 14 }}
@@ -35,6 +43,7 @@ function ReportCard({ report, activities, user, busy, run }) {
     <blockquote>{report.text}</blockquote>
     {ai && report.extracted_activity && <p className="muted">Report says “{report.extracted_activity}” → matched to <strong>{report.activity_id} · {activity?.name}</strong>{report.match_method ? ` (${report.match_method})` : ''}</p>}
     {!ai && <p><strong>{report.activity_id}</strong> · {activity?.name}</p>}
+    <PlanCheck plan={report.plan}/>
     {report.issue && <p className="issue"><AlertTriangle size={13}/> {report.issue}</p>}
     <p className="muted">Cumulative progress: <strong>{report.progress}%</strong>
       {report.quantity_done != null && <> = <strong>{Number(report.quantity_done).toLocaleString()} {report.quantity_unit}</strong>{activity?.total_quantity ? ` of ${Number(activity.total_quantity).toLocaleString()} ${activity.unit}` : ''}</>}
@@ -93,18 +102,32 @@ function ManualReportForm({ data, busy, run }) {
   </form>;
 }
 
-export function ReviewPage({ data, user, busy, run }) {
+export function ReviewPage({ data, user, busy, run, openPlan }) {
   const [filter, setFilter] = useState('pending');
+  const [replan, setReplan] = useState(null);
   const shown = data.reports.filter((r) => filter === 'all' || r.status === filter);
+  const matching = data.reports.filter((r) => r.status === 'pending' && ['met', 'ahead'].includes(r.plan?.verdict) && !r.needs_review);
+  const onReplan = (value) => setReplan(value || null);
   return <div className="review-grid">
     <section className="panel">
       <div className="section-title">
         <h2>Site reports</h2>
         <div className="segmented">{['pending', 'approved', 'rejected', 'all'].map((f) => <button key={f} className={filter === f ? 'active' : ''} onClick={() => setFilter(f)}>{f} ({f === 'all' ? data.reports.length : data.reports.filter((r) => r.status === f).length})</button>)}</div>
       </div>
-      <p className="muted">AI suggestions show the model, how the activity was matched and the similarity score. Correct the activity or progress before approving when needed; every decision is audited.</p>
+      <p className="muted">AI suggestions show the model, how the activity was matched and, for day reports, how the work compares with the day's plan. Correct the activity or progress before approving when needed; every decision is audited.</p>
+      {can(user, 'manager') && matching.length > 0 && <div className="batch-bar">
+        <span><CheckCheck size={16}/> {matching.length} item(s) match the day's plan and need no closer look.</span>
+        <button className="primary" disabled={busy} onClick={() => run(async () => {
+          const r = await request('/reports/approve-batch', post({ only_matching: true }));
+          onReplan(r.replan);
+        }, `Approved ${matching.length} item(s) that match the plan.`)}>Approve all that match the plan</button>
+      </div>}
+      {replan?.message && <div className={`replan-note ${replan.plan ? 'has-plan' : ''}`}>
+        <p>{replan.message}</p>
+        {replan.plan && openPlan && <button className="primary" onClick={() => openPlan(replan.plan.id)}>Review the draft re-plan <ChevronRight size={15}/></button>}
+      </div>}
       <AnimatePresence mode="popLayout" initial={false}>
-        {shown.map((r) => <ReportCard key={r.id} report={r} activities={data.activities} user={user} busy={busy} run={run}/>)}
+        {shown.map((r) => <ReportCard key={r.id} report={r} activities={data.activities} user={user} busy={busy} run={run} onReplan={onReplan}/>)}
       </AnimatePresence>
       {!shown.length && <p className="muted">No {filter} reports.</p>}
     </section>

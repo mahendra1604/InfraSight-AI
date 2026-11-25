@@ -89,10 +89,28 @@ def test_invalid_json_is_retried_once(ollama):
     assert "invalid" in ollama["requests"][1]["messages"][-1]["content"]
 
 
-def test_truncated_output_is_a_clear_error(ollama):
-    ollama["replies"] = [(200, ollama_reply('{"entries": [', done_reason="length", eval_count=2048))]
+def test_truncated_output_is_retried_once_then_a_clear_error(ollama):
+    cut = (200, ollama_reply('{"entries": [', done_reason="length", eval_count=2048))
+    ollama["replies"] = [cut, (200, ollama_reply(json.dumps(GOOD)))]
+    result = run(q.extract_from_text("x"))
+    assert result["meta"]["attempts"] == 2 and "Answer briefly" in ollama["requests"][1]["messages"][-1]["content"]
+    assert len(ollama["requests"][1]["messages"]) == 2           # the looping answer is not sent back
+    ollama["replies"] = [cut, cut]
     with pytest.raises(q.QwenBadOutput, match="cut off"):
         run(q.extract_from_text("x"))
+
+
+def test_dpr_requests_get_a_larger_answer_budget_and_no_quotes(ollama):
+    """Real NHIDCL BOQ sections were cut off at 2,048 tokens: DPR reading gets 4,096 and no per-item quote."""
+    item = {"name": "Earthwork in excavation", "category": "earthworks", "quantity": 100, "unit": "cum",
+            "duration_value": None, "duration_unit": None, "daily_rate": None, "start_after": [], "needs_review": False}
+    reply = {"project_name": None, "start_date": None, "completion_date": None, "answer": "", "items": [item], "warnings": []}
+    ollama["replies"] = [(200, ollama_reply(json.dumps(reply)))]
+    result = run(q.extract_dpr_from_text("BOQ text"))
+    sent = ollama["requests"][0]
+    assert sent["options"]["num_predict"] == 4096
+    assert "evidence" not in sent["format"]["properties"]["items"]["items"]["properties"]
+    assert result["items"][0]["name"] == "Earthwork in excavation"
 
 
 def test_thinking_only_output_is_explained(ollama):

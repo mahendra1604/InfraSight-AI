@@ -63,7 +63,13 @@ def current_user(request: Request) -> CurrentUser:
         raise HTTPException(401, "Your session expired. Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid session. Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
-    return CurrentUser(payload["sub"], payload.get("name", payload["sub"]), payload.get("role", "viewer"))
+    # The token proves who you are; your current role always comes from the database, so deleting
+    # an account or changing a role takes effect immediately, not when the token expires.
+    with db.session() as s:
+        user = s.scalar(select(User).where(User.username == payload.get("sub")))
+    if not user:
+        raise HTTPException(401, "This account no longer exists. Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
+    return CurrentUser(user.username, user.display_name, user.role)
 
 
 def require(role: str):

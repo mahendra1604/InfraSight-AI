@@ -41,9 +41,21 @@ def test_same_file_twice_is_detected_as_duplicate(client):
 def test_progress_decrease_is_skipped(client):
     extraction = sample_extraction()
     extraction["entries"][0]["progress"] = 30.0                  # A102 is already 40 %
+    text = SAMPLE_TEXT.replace("Cumulative progress: 60%", "Cumulative progress: 30%")
+    with patch("app.qwen_service.extract_from_text", new=AsyncMock(return_value=extraction)):
+        job = client.get(f"/api/jobs/{upload(client, data=text.encode()).json()['id']}").json()
+    assert any("cannot decrease" in s["reason"] for s in job["result"]["skipped"])
+
+
+def test_percentage_not_written_in_the_report_is_ignored(client):
+    """Recorded from the real model: '1,050 sqm cleared today' came back as 100 %."""
+    extraction = sample_extraction()
+    extraction["entries"][1]["progress"] = 100.0                 # columns: the report says 20 %
     with patch("app.qwen_service.extract_from_text", new=AsyncMock(return_value=extraction)):
         job = client.get(f"/api/jobs/{upload(client).json()['id']}").json()
-    assert any("cannot decrease" in s["reason"] for s in job["result"]["skipped"])
+    columns = next(e for e in job["result"]["extraction"]["entries"] if e["activity_text"] == "Ground floor columns")
+    assert columns["progress"] is None and any("no such percentage" in w for w in columns["warnings"])
+    assert "A103" not in {r["activity_id"] for r in job["result"]["created_reports"]}
 
 
 def test_ollama_down_and_timeout_fail_the_job_with_clear_messages(client):

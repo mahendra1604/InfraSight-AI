@@ -24,7 +24,7 @@ UNIT_ALIASES: dict[str, set[str]] = {
     "sqft": {"sqft", "sq ft", "sq.ft", "sq. ft", "ft2", "ft²", "square feet", "square foot"},
     "m3": {"m3", "m³", "cum", "cu m", "cu.m", "cu. m", "cubic metre", "cubic meter", "cubic metres", "cubic meters"},
     "nos": {"nos", "no", "no.", "nos.", "number", "numbers", "unit", "units", "pcs", "pc", "piece", "pieces", "each", "ea", "count"},
-    "t": {"t", "ton", "tons", "tonne", "tonnes"},
+    "t": {"t", "ton", "tons", "tonne", "tonnes", "mt", "m.t", "metric ton", "metric tons", "metric tonne", "metric tonnes"},
     "kg": {"kg", "kgs", "kilogram", "kilograms"},
 }
 _LOOKUP = {alias: canonical for canonical, aliases in UNIT_ALIASES.items() for alias in aliases}
@@ -84,6 +84,7 @@ def fmt(value: Optional[float]) -> str:
 class QuantityProgress:
     progress: Optional[float] = None
     quantity_done: Optional[float] = None       # cumulative, in the activity's unit
+    today: Optional[float] = None               # this period's work, in the activity's unit (when the report says "today")
     unit: Optional[str] = None
     notes: list[str] = field(default_factory=list)
     needs_review: bool = False
@@ -92,11 +93,13 @@ class QuantityProgress:
 
 def progress_from_quantity(total_quantity: Optional[float], total_unit: Optional[str], approved_progress: float,
                            done: Optional[float] = None, today: Optional[float] = None, unit: Optional[str] = None,
-                           report_total: Optional[float] = None) -> QuantityProgress:
+                           report_total: Optional[float] = None, others_pending: bool = True) -> QuantityProgress:
     """Turn a reported quantity into cumulative % complete.
 
     done:  cumulative quantity to date ("180 m laid so far", "180 of 450 m")
     today: quantity in this period only ("40 m laid today") -> added to the approved quantity
+    others_pending: another unreviewed report exists for the activity, so "approved + today" may miss or
+                    double-count work; the result is then flagged for review.
     """
     result = QuantityProgress()
     reported_unit = normalize_unit(unit)
@@ -137,9 +140,15 @@ def progress_from_quantity(total_quantity: Optional[float], total_unit: Optional
             return result
         previous = approved_progress / 100 * total
         cumulative = previous + increment
-        result.notes.append(f"Cumulative quantity = previously approved {fmt(previous)} {base_unit} + this period's "
-                            f"{fmt(increment)} {base_unit}. Check that no other pending report already includes this work.")
-        result.needs_review = True
+        result.today = round(increment, 3)
+        if others_pending:
+            result.notes.append(f"Cumulative quantity = previously approved {fmt(previous)} {base_unit} + this period's "
+                                f"{fmt(increment)} {base_unit}. Another report for this activity is still pending: check "
+                                "that it does not already include this work.")
+            result.needs_review = True
+        else:
+            result.notes.append(f"Cumulative quantity = previously approved {fmt(previous)} {base_unit} + this period's "
+                                f"{fmt(increment)} {base_unit}.")
     else:
         result.reason = "No quantity value."
         return result

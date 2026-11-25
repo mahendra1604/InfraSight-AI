@@ -16,6 +16,12 @@ Activity: Ground floor columns
 Activity ID: A103
 Cumulative progress: 20%
 Issue: Reinforcement delivery was delayed.
+
+Activity: Ground floor slab
+Cumulative progress: 0%
+Issue: Waiting for column completion.
+
+Safety: toolbox talk held.
 """
 
 _EXTRACTION = {

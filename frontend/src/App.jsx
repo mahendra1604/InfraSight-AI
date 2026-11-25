@@ -1,15 +1,19 @@
 import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Activity, ArrowUpRight, Bot, Box, Building2, CalendarRange, ChevronRight, FileText, GitBranch, LayoutDashboard, LogOut, Moon, Move3d,
-  Presentation, Ruler, ShieldCheck, Sparkles, Sun, TrendingUp, X } from 'lucide-react';
+import { Activity, ArrowUpRight, Bot, Box, Building2, CalendarCheck, CalendarDays, CalendarRange, ChevronRight, ClipboardList, FileText,
+  FileUp, GitBranch, LayoutDashboard, LogOut, Moon, Move3d, Presentation, Ruler, Send, ShieldCheck, Sparkles, Sun, TrendingUp,
+  Users as UsersIcon, X } from 'lucide-react';
 import { can, fmtDate, getToken, onUnauthorized, request, setToken } from './api';
-import { AnalysePage } from './components/Analyse';
+import { DayPlansPage } from './components/DayPlans';
 import { DependenciesPage } from './components/Dependencies';
 import { Login } from './components/Login';
+import { MyDayPage, MyReportsPage } from './components/MyDay';
+import { ProjectDprPage } from './components/ProjectDpr';
 import { ReviewPage } from './components/Review';
 import { RiskPage } from './components/Risk';
 import { SchedulePage } from './components/Schedule';
 import { SitePlansPage } from './components/SitePlans';
+import { UsersPage } from './components/Users';
 import { AnimatedNumber, FadeIn, GrowBar, PageTransition, staggerChild, staggerParent, useMotionSetting } from './motion';
 import { TiltCard, useUi } from './ui';
 
@@ -17,31 +21,60 @@ const SiteModelPanel = lazy(() => import('./components/three/SiteModelPanel'));
 const BackgroundWorld = lazy(() => import('./components/three/BackgroundWorld'));
 const Skyline3D = lazy(() => import('./components/three/Skyline3D'));
 
-const NAV = [
-  ['Overview', LayoutDashboard], ['Analyse reports', Bot], ['Report review', FileText], ['Site plans', Ruler], ['Activities', Activity],
-  ['Dependencies', GitBranch], ['Delay risk', TrendingUp], ['Schedule', CalendarRange], ['Audit trail', ShieldCheck],
-];
+const PAGES = {
+  Overview: LayoutDashboard, 'My day': CalendarCheck, 'My reports': ClipboardList, 'Project DPR': FileUp, 'Day plans': CalendarDays,
+  'Report review': FileText, 'Site plans': Ruler, Activities: Activity, Dependencies: GitBranch, 'Delay risk': TrendingUp,
+  Schedule: CalendarRange, 'Audit trail': ShieldCheck, Users: UsersIcon,
+};
+const ANALYSIS = ['Activities', 'Dependencies', 'Delay risk', 'Schedule', 'Audit trail'];
+const MANAGER_NAV = ['Overview', 'Project DPR', 'Day plans', 'Report review', 'Site plans', ...ANALYSIS];
+/** Each role gets its own screens: engineers work from their day plan, managers run the project, viewers read. */
+const NAV_BY_ROLE = {
+  engineer: ['My day', 'My reports', 'Overview'],
+  viewer: ['Overview', 'Day plans', ...ANALYSIS],
+  manager: MANAGER_NAV,
+  admin: [...MANAGER_NAV, 'Users'],
+};
+const HOME = { engineer: 'My day' };
 const TAGLINES = {
   Overview: 'A clear view of progress. A better view of what comes next.',
-  'Analyse reports': 'Turn daily reports, scans and photos into reviewable progress updates.',
+  'My day': 'Your tasks and targets for the day, and your day report.',
+  'My reports': 'Your day reports and how each one compared with the plan.',
+  'Project DPR': 'Turn a Detailed Project Report into a day-wise plan, or check a site progress report.',
+  'Day plans': 'Day-wise targets, risk analysis, approvals and what is happening on site.',
   'Site plans': 'Read printed dimensions from a drawing, set activity quantities and start a draft schedule.',
-  'Report review': 'Verify AI suggestions before they change the project.',
+  'Report review': 'Confirm what the AI read before it changes the project.',
   Activities: 'Planned versus actual progress for every schedule activity.',
   Dependencies: 'Critical path, float and the downstream impact of delays.',
   'Delay risk': 'Machine-learning delay probability and risk ranking.',
   Schedule: 'Import and version the project baseline.',
   'Audit trail': 'Every decision, who made it, and the evidence behind it.',
+  Users: 'Who can sign in, and what each role can do.',
 };
+const AUDIT_LABEL = { set_quantity: 'Activity quantity set', approve_plan: 'Day plan approved', edit_plan: 'Draft plan edited',
+  discard_plan: 'Draft plan discarded', assign_plan: 'Engineer assignment', user_create: 'User created', user_update: 'User updated',
+  user_delete: 'User deleted' };
 
-function Overview({ data, ai, pending, setTab, aiBusy }) {
+function Overview({ data, ai, pending, setTab, aiBusy, user, openPlan }) {
   const [risks, setRisks] = useState([]);
+  const [today, setToday] = useState(null);
   useEffect(() => { request('/predictions').then((d) => setRisks(d.predictions.filter((p) => p.risk_level !== 'low').slice(0, 3))).catch(() => {}); }, [data]);
+  useEffect(() => { request('/day').then(setToday).catch(() => {}); }, [data]);
+  const drafts = data.plans.filter((p) => p.status === 'draft');
+  const active = data.plans.find((p) => p.status === 'approved');
+  const engineer = user.role === 'engineer';
   const stats = [
     ['Actual progress', data.summary.actual, 1, '%', 'Verified activity average'],
-    ['Planned progress', data.summary.planned, 1, '%', 'Baseline average'],
+    ['Planned progress', data.summary.planned, 1, '%', active ? 'From the approved day plan' : 'Baseline average'],
     ['Behind schedule', data.summary.behind, 0, '', 'Activities below planned progress'],
-    ['Awaiting review', pending.length, 0, '', 'Reports requiring a decision'],
+    engineer ? ['My tasks today', today?.tasks.length || 0, 0, '', 'From the approved day plan'] : ['Awaiting review', pending.length, 0, '', 'Values requiring a decision'],
   ];
+  const next = engineer
+    ? { title: <>Today's plan is<br/>ready for you.</>, text: today?.tasks.length ? `${today.tasks.length} task(s) are planned for you today. Report what was done when the day ends.` : 'Nothing is planned for you today. Check My day for your next tasks.', button: 'Open my day', go: () => setTab('My day') }
+    : drafts.length && can(user, 'manager')
+      ? { title: <>A plan is waiting<br/>for your approval.</>, text: `${drafts[0].title}: check the risk analysis and daily targets, assign engineers, then approve it.`, button: 'Review the draft plan', go: () => openPlan(drafts[0].id) }
+      : { title: <>Keep your progress<br/>grounded in evidence.</>, text: pending.length ? `${pending.length} value(s) are ready for review. Confirm the activity and progress before updating your project.` : 'All reports have been reviewed.',
+        button: pending.length ? 'Review reports' : can(user, 'manager') ? 'Upload a DPR' : 'Open day plans', go: () => setTab(pending.length && can(user, 'manager') ? 'Report review' : can(user, 'manager') ? 'Project DPR' : 'Day plans') };
   return <>
     <motion.section className="stats" variants={staggerParent} initial="hidden" animate="show">
       {stats.map(([label, value, decimals, suffix, caption], i) => <TiltCard key={label} variants={staggerChild}>
@@ -51,7 +84,7 @@ function Overview({ data, ai, pending, setTab, aiBusy }) {
     </motion.section>
     <FadeIn as="section" className="panel model-panel" delay={0.15}>
       <div className="section-title"><div><span className="eyebrow">DIGITAL TWIN · LIVE PROGRESS</span><h2>3D site model</h2></div>
-        <button onClick={() => setTab('Site plans')}><Box size={14}/> Update from a site plan</button></div>
+        {can(user, 'manager') && <button onClick={() => setTab('Site plans')}><Box size={14}/> Update from a site plan</button>}</div>
       <Suspense fallback={<div className="scene-loading"><Box className="spin-slow" size={22}/> Loading 3D…</div>}>
         <SiteModelPanel paused={aiBusy} refreshKey={data.activities.map((a) => `${a.id}${a.actual}`).join()}/>
       </Suspense>
@@ -65,12 +98,12 @@ function Overview({ data, ai, pending, setTab, aiBusy }) {
       </FadeIn>
       <FadeIn as="section" className="panel attention" delay={0.35}>
         <span className="eyebrow">NEXT ACTION</span>
-        <h2>Keep your progress<br/>grounded in evidence.</h2>
-        <p>{pending.length ? `${pending.length} report(s) are ready for review. Confirm the activity and progress before updating your project.` : 'All reports have been reviewed. Upload a site report to continue.'}</p>
-        <motion.button className="primary" whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={() => setTab(pending.length ? 'Report review' : 'Analyse reports')}>
-          {pending.length ? 'Review reports' : 'Analyse a report'} <ChevronRight size={16}/></motion.button>
-        {risks.length > 0 && <div className="attention-note"><TrendingUp size={21}/><p>Highest delay risk: {risks.map((r) => `${r.activity_id} (${Math.round(r.delay_probability * 100)}%)`).join(', ')}<small><button className="linklike" onClick={() => setTab('Delay risk')}>Open delay risk →</button></small></p></div>}
-        <div className="attention-note"><Bot size={21}/><p>{ai?.available ? `Local AI ready: ${ai.text_installed ? 'text ✓' : 'text ✗'} · ${ai.vision_installed ? 'vision ✓' : 'vision ✗'}` : 'Local AI offline: start Ollama'}<small>Every review is recorded in the audit trail.</small></p></div>
+        <h2>{next.title}</h2>
+        <p>{next.text}</p>
+        <motion.button className="primary" whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={next.go}>{next.button} <ChevronRight size={16}/></motion.button>
+        {active && <div className="attention-note"><CalendarDays size={21}/><p>Approved plan: {active.title}<small>Finishes {fmtDate(active.finish_date)}{active.summary?.finish_change_days ? ` (${active.summary.finish_change_days > 0 ? '+' : ''}${active.summary.finish_change_days} days vs the previous plan)` : ''}</small></p></div>}
+        {risks.length > 0 && <div className="attention-note"><TrendingUp size={21}/><p>Highest delay risk: {risks.map((r) => `${r.activity_id} (${Math.round(r.delay_probability * 100)}%)`).join(', ')}<small><button className="linklike" onClick={() => setTab(engineer ? 'My day' : 'Delay risk')}>{engineer ? 'Open my day →' : 'Open delay risk →'}</button></small></p></div>}
+        <div className="attention-note"><Bot size={21}/><p>{ai?.available ? `Local AI ready: ${ai.text_installed ? 'text ✓' : 'text ✗'} · ${ai.vision_installed ? 'vision ✓' : 'vision ✗'}` : 'Local AI offline: start Ollama'}<small>Every decision is recorded in the audit trail.</small></p></div>
       </FadeIn>
     </div>
   </>;
@@ -104,13 +137,16 @@ function ActivitiesPage({ data, aiBusy }) {
 function Audit({ data }) {
   return <FadeIn as="section" className="panel"><h2>Review history</h2>
     {data.audit.length ? <motion.div className="timeline" variants={staggerParent} initial="hidden" animate="show">{data.audit.map((a) => <motion.div className="audit-row" key={a.id} variants={staggerChild}><ShieldCheck size={18}/><div>
-      <strong>{a.action === 'set_quantity' ? 'Activity quantity set' : `Report ${a.report_id} · ${a.action}`}{a.actor ? ` · ${a.actor}` : ''}{a.created_at ? ` · ${fmtDate(a.created_at)}` : ''}</strong><p>{a.details}</p></div></motion.div>)}</motion.div>
-      : <p className="muted">Review a report to create the first audit entry.</p>}
+      <strong>{AUDIT_LABEL[a.action] || `Report ${a.report_id} · ${a.action}`}{a.actor ? ` · ${a.actor}` : ''}{a.created_at ? ` · ${fmtDate(a.created_at)}` : ''}</strong><p>{a.details}</p></div></motion.div>)}</motion.div>
+      : <p className="muted">Review a report or approve a plan to create the first audit entry.</p>}
   </FadeIn>;
 }
 
 const slug = (name) => name.toLowerCase().replace(/\s+/g, '-');
-const tabFromHash = () => NAV.find(([name]) => slug(name) === window.location.hash.replace(/^#\/?/, '').split('?')[0])?.[0] || 'Overview';
+function parseHash() {
+  const [path, query] = window.location.hash.replace(/^#\/?/, '').split('?');
+  return { name: Object.keys(PAGES).find((name) => slug(name) === path) || null, params: new URLSearchParams(query || '') };
+}
 
 export function App() {
   const { reduced, toggle: toggleMotion } = useMotionSetting();
@@ -119,10 +155,12 @@ export function App() {
   const [worldModel, setWorldModel] = useState(null);
   const [config, setConfig] = useState(null);
   const [user, setUser] = useState(null);
-  const [tab, setTabState] = useState(tabFromHash);
-  const setTab = useCallback((name) => { setTabState(name); window.location.hash = `/${slug(name)}`; }, []);
+  const [tab, setTabState] = useState(() => parseHash().name);
+  const [planFocus, setPlanFocus] = useState(() => Number(parseHash().params.get('plan')) || null);
+  const setTab = useCallback((name, query = '') => { setTabState(name); window.location.hash = `/${slug(name)}${query ? `?${query}` : ''}`; }, []);
+  const openPlan = useCallback((id) => { setPlanFocus(id); setTab('Day plans', `plan=${id}`); }, [setTab]);
   useEffect(() => {
-    const onHash = () => setTabState(tabFromHash());
+    const onHash = () => { const { name, params } = parseHash(); setTabState(name); if (params.get('plan')) setPlanFocus(Number(params.get('plan'))); };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -132,7 +170,6 @@ export function App() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [activeJob, setActiveJob] = useState(null);
 
   const signOut = useCallback(() => { setToken(null); setUser(null); setData(null); }, []);
   useEffect(() => onUnauthorized(signOut), [signOut]);
@@ -146,8 +183,9 @@ export function App() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const [project, summary, activities, reports, audit] = await Promise.all(['/project', '/summary', '/activities', '/reports', '/audit'].map((p) => request(p)));
-    setData({ project, summary, activities, reports, audit });
+    const [project, summary, activities, reports, audit, plans] = await Promise.all(
+      ['/project', '/summary', '/activities', '/reports', '/audit', '/workplans'].map((p) => request(p)));
+    setData({ project, summary, activities, reports, audit, plans });
   }, []);
   const refreshAi = useCallback(() => request('/ai/status').then(setAi).catch(() => setAi({ available: false })), []);
   const checkJobs = useCallback(() => request('/jobs?limit=5').then((jobs) => setAiBusy(jobs.some((j) => ['queued', 'running'].includes(j.status)))).catch(() => {}), []);
@@ -173,11 +211,17 @@ export function App() {
   if (!config && !error) return <div className="login-page"><div className="panel">Connecting to InfraSight…</div></div>;
   if (!user) return config ? <Login config={config} onLogin={setUser}/> : <div className="login-page"><div className="error">{error}</div></div>;
 
+  const nav = NAV_BY_ROLE[user.role] || NAV_BY_ROLE.viewer;
+  const current = nav.includes(tab) ? tab : HOME[user.role] || 'Overview';
   const pending = data?.reports.filter((r) => r.status === 'pending') || [];
+  const drafts = data?.plans.filter((p) => p.status === 'draft').length || 0;
+  const live = data?.project.mode === 'live';
+  const projectName = data?.project.name || 'Riverside Infrastructure';
   const aiLabel = !ai ? 'checking AI…' : ai.available ? `AI ready · ${ai.text_model}${ai.vision_installed ? ` + ${ai.vision_model}` : ''}` : 'AI offline (start Ollama)';
+  const badge = (name) => (name === 'Report review' && pending.length ? pending.length : name === 'Day plans' && drafts && can(user, 'manager') ? drafts : 0);
   return <>
     <Suspense fallback={null}>
-      <BackgroundWorld model={worldModel} tab={tab} theme={theme} reduced={reduced} paused={aiBusy} focusIds={focus || []}
+      <BackgroundWorld model={worldModel} tab={current} theme={theme} reduced={reduced} paused={aiBusy} focusIds={focus || []}
         presentation={presentation} freeCamera={freeCamera}/>
     </Suspense>
     <div className="world-veil"/>
@@ -191,15 +235,17 @@ export function App() {
     <motion.aside initial={{ x: -30, opacity: 0 }} animate={{ x: 0, opacity: 1 }} transition={{ duration: 0.5 }}>
       <a className="brand" href="/" aria-label="InfraSight home"><motion.span className="brand-icon" whileHover={{ rotate: -8, scale: 1.08 }}><Building2 size={23}/></motion.span>InfraSight<span className="ai">AI</span></a>
       <div className="workspace-label">WORKSPACE</div>
-      <div className="workspace"><span className="initials">RI</span><div>Riverside project<small>Synthetic demo project</small></div></div>
-      <nav>{NAV.map(([name, Icon]) => <button key={name} className={tab === name ? 'active' : ''} onClick={() => setTab(name)}>
-        {tab === name && <motion.span className="nav-indicator" layoutId="nav-indicator" transition={{ type: 'spring', stiffness: 420, damping: 34 }}/>}
-        <Icon size={18}/>{name}{name === 'Report review' && pending.length > 0 && <motion.b key={pending.length} initial={{ scale: 0.4 }} animate={{ scale: 1 }}>{pending.length}</motion.b>}
-      </button>)}</nav>
-      <div className="sidebar-bottom"><span className={`dot ${aiBusy ? 'busy' : ''}`}/> {aiBusy ? 'AI is working…' : ai?.available ? 'Local AI online' : 'Local AI offline'} <small>v0.4 · six-module prototype</small></div>
+      <div className="workspace"><span className="initials">{projectName.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase()}</span>
+        <div>{projectName}<small>{live ? 'Live day-wise plan' : 'Synthetic demo project'}</small></div></div>
+      <div className="role-label">{{ engineer: 'SITE ENGINEER', manager: 'PROJECT MANAGER', admin: 'ADMIN', viewer: 'VIEWER' }[user.role] || user.role}</div>
+      <nav>{nav.map((name) => { const Icon = PAGES[name]; return <button key={name} className={current === name ? 'active' : ''} onClick={() => setTab(name)}>
+        {current === name && <motion.span className="nav-indicator" layoutId="nav-indicator" transition={{ type: 'spring', stiffness: 420, damping: 34 }}/>}
+        <Icon size={18}/>{name}{badge(name) > 0 && <motion.b key={badge(name)} initial={{ scale: 0.4 }} animate={{ scale: 1 }}>{badge(name)}</motion.b>}
+      </button>; })}</nav>
+      <div className="sidebar-bottom"><span className={`dot ${aiBusy ? 'busy' : ''}`}/> {aiBusy ? 'AI is working…' : ai?.available ? 'Local AI online' : 'Local AI offline'} <small>v0.5 · day-wise planning</small></div>
     </motion.aside>
     <main>
-      <header><div>Workspace <ChevronRight size={14}/> Riverside Infrastructure <ChevronRight size={14}/> {tab}</div>
+      <header><div>Workspace <ChevronRight size={14}/> {projectName} <ChevronRight size={14}/> {current}</div>
         <div className="user-chip">
           <button className="motion-toggle" onClick={() => setPresentation(true)} title="Hide the panels and tour the 3D world (Esc to exit)"><Presentation size={14}/> Present</button>
           <button className="motion-toggle" onClick={toggleTheme} title="Switch between dark and light theme">{theme === 'dark' ? <Moon size={14}/> : <Sun size={14}/>} {theme === 'dark' ? 'Dark' : 'Light'}</button>
@@ -212,28 +258,34 @@ export function App() {
       </header>
       <div className="content">
         <AnimatePresence mode="wait">
-          <motion.div key={tab} className="page-heading" initial={{ opacity: 0, x: -12 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }}>
-            <div><div className="eyebrow">PROJECT INTELLIGENCE</div><h1>{tab === 'Overview' ? 'Project overview' : tab}</h1><p>{TAGLINES[tab]}</p></div>
-            {can(user, 'engineer') && tab !== 'Analyse reports' && <motion.button className="upload" whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={() => setTab('Analyse reports')}><Bot size={16}/> Analyse a report</motion.button>}
+          <motion.div key={current} className="page-heading" initial={{ opacity: 0, x: -12 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }}>
+            <div><div className="eyebrow">PROJECT INTELLIGENCE</div><h1>{current === 'Overview' ? 'Project overview' : current}</h1><p>{TAGLINES[current]}</p></div>
+            {user.role === 'engineer' && current !== 'My day' && <motion.button className="upload" whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={() => setTab('My day')}><Send size={16}/> Submit day report</motion.button>}
+            {can(user, 'manager') && current !== 'Project DPR' && <motion.button className="upload" whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={() => setTab('Project DPR')}><FileUp size={16}/> Upload DPR</motion.button>}
           </motion.div>
         </AnimatePresence>
-        <div className="demo"><span className="dot"/><strong>Demo workspace</strong><span>Synthetic data · as of {fmtDate(data?.project.as_of)} · {aiLabel} · delay model trained on synthetic history</span></div>
+        <div className="demo"><span className="dot"/>{live
+          ? <><strong>Live project</strong><span>Day-wise plan approved · progress as of {fmtDate(data?.project.as_of)} · {aiLabel}</span></>
+          : <><strong>Demo workspace</strong><span>Synthetic data · as of {fmtDate(data?.project.as_of)} · {aiLabel} · delay model trained on synthetic history</span></>}</div>
         <AnimatePresence>{error && <motion.div role="alert" className="error" initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>{error} {!data && <button onClick={() => run(async () => {})}>Retry connection</button>}</motion.div>}</AnimatePresence>
         <AnimatePresence>{notice && <motion.div role="status" className="notice" initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>{notice}</motion.div>}</AnimatePresence>
-        {!data ? <div className="panel">{error ? 'Start the backend on port 8000, then retry.' : 'Loading your project…'}</div> :
-          <AnimatePresence mode="wait"><PageTransition id={tab} key={tab}>
-            {tab === 'Overview' && <><Overview data={data} ai={ai} pending={pending} setTab={setTab} aiBusy={aiBusy}/><ActivitiesTable data={data}/></>}
-            {tab === 'Analyse reports' && <AnalysePage user={user} ai={ai} activeJob={activeJob} setActiveJob={setActiveJob}
-              onChanged={() => { refresh(); refreshAi(); checkJobs(); }} onReview={() => setTab('Report review')}/>}
-            {tab === 'Report review' && <ReviewPage data={data} user={user} busy={busy} run={run}/>}
-            {tab === 'Site plans' && <SitePlansPage user={user} data={data} onChanged={() => { refresh(); checkJobs(); }}/>}
-            {tab === 'Activities' && <ActivitiesPage data={data} aiBusy={aiBusy}/>}
-            {tab === 'Dependencies' && <DependenciesPage paused={aiBusy} key={data.activities.map((a) => `${a.id}${a.actual}`).join()}/>}
-            {tab === 'Delay risk' && <RiskPage user={user} paused={aiBusy} key={data.activities.map((a) => a.actual).join()}/>}
-            {tab === 'Schedule' && <SchedulePage user={user} onChanged={refresh} paused={aiBusy}/>}
-            {tab === 'Audit trail' && <Audit data={data}/>}
+        {!data ? <div className="panel">{error ? 'Start the backend, then retry.' : 'Loading your project…'}</div> :
+          <AnimatePresence mode="wait"><PageTransition id={current} key={current}>
+            {current === 'Overview' && <><Overview data={data} ai={ai} pending={pending} setTab={setTab} aiBusy={aiBusy} user={user} openPlan={openPlan}/><ActivitiesTable data={data}/></>}
+            {current === 'My day' && <MyDayPage user={user} onChanged={() => { refresh(); checkJobs(); }}/>}
+            {current === 'My reports' && <MyReportsPage/>}
+            {current === 'Project DPR' && <ProjectDprPage ai={ai} onChanged={() => { refresh(); refreshAi(); checkJobs(); }} openPlan={openPlan} openReview={() => setTab('Report review')}/>}
+            {current === 'Day plans' && <DayPlansPage user={user} initialPlan={planFocus} onChanged={refresh}/>}
+            {current === 'Report review' && <ReviewPage data={data} user={user} busy={busy} run={run} openPlan={openPlan}/>}
+            {current === 'Site plans' && <SitePlansPage user={user} data={data} onChanged={() => { refresh(); checkJobs(); }}/>}
+            {current === 'Activities' && <ActivitiesPage data={data} aiBusy={aiBusy}/>}
+            {current === 'Dependencies' && <DependenciesPage paused={aiBusy} key={data.activities.map((a) => `${a.id}${a.actual}`).join()}/>}
+            {current === 'Delay risk' && <RiskPage user={user} paused={aiBusy} key={data.activities.map((a) => a.actual).join()}/>}
+            {current === 'Schedule' && <SchedulePage user={user} onChanged={refresh} paused={aiBusy}/>}
+            {current === 'Audit trail' && <Audit data={data}/>}
+            {current === 'Users' && <UsersPage user={user}/>}
           </PageTransition></AnimatePresence>}
-        <footer>InfraSight AI <span>Local LLM extraction · semantic matching · CPM · delay prediction · 3D digital twin — built for a six-member capstone team</span></footer>
+        <footer>InfraSight AI <span>DPR → day-wise plan · local LLM reading · plan verification · CPM · delay prediction · 3D digital twin</span></footer>
       </div>
     </main>
   </motion.div>

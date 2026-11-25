@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="{{ lang }}"><head><meta charset="utf-8"><title>Day-wise plan report</title>{% include "_style.html" %}</head>
+<body>
+<section>
+  <div class="head">
+    <div>
+      <div class="brand">InfraSight AI</div>
+      <h1>{{ L('plan_report') }}</h1>
+      <div class="project">{{ project }} · {{ plan.title }} (#{{ plan.id }})</div>
+    </div>
+    <div class="right small">{{ status_word }}<br>Generated {{ generated }}</div>
+  </div>
+
+  <table class="info">
+    <tr><th>{{ L('status') }}</th><td>{{ status_word }}</td>
+        <th>{{ L('approved_by') }}</th><td>{% if plan.approved_by %}{{ names.get(plan.approved_by, plan.approved_by) }} · {{ plan.approved_at[:10] | short_date }}{% else %}—{% endif %}</td></tr>
+    <tr><th>{{ L('plan') }}</th><td colspan="3">{{ plan.source }}{% if plan.meta.reason and plan.meta.reason != plan.source %} · {{ plan.meta.reason }}{% endif %}</td></tr>
+  </table>
+  {% if plan.meta.summary %}<p>{{ plan.meta.summary }}</p>{% endif %}
+
+  <div class="stats">
+    <div>{{ L('start') }}<strong>{{ summary.start | short_date }}</strong><span class="small">{{ summary.days_per_week }}-day week</span></div>
+    <div>{{ L('finish') }}<strong>{{ summary.finish | short_date }}</strong>
+      <span class="small">{% if summary.finish_change_days %}{{ '%+d' | format(summary.finish_change_days) }} days vs the approved plan{% elif summary.completion_date %}DPR completion {{ summary.completion_date | short_date }}{% endif %}</span></div>
+    <div>{{ L('working_days') }}<strong>{{ summary.working_days }}</strong><span class="small">{{ summary.activities }} activities · {{ summary.tasks }} day tasks</span></div>
+    <div>{{ L('risk') }}<strong>{{ summary.levels.get('high', 0) }} high</strong><span class="small">{{ summary.levels.get('medium', 0) }} medium · {{ summary.levels.get('low', 0) }} low</span></div>
+  </div>
+
+  {% if checks %}
+  <h2>{{ L('checks') }}</h2>
+  {% for c in checks %}<div class="check {{ c.level }}">{{ c.text }}</div>{% endfor %}
+  {% endif %}
+
+  <h2>{{ L('timeline') }}</h2>
+  <table class="bars">
+    {% for b in bars %}
+    <tr><td style="width: 34%"><span class="id">{{ b.activity_id }}</span> {{ b.name }}</td>
+        <td><div class="track"><div class="bar {{ 'critical' if b.critical else '' }}" style="left: {{ b.left }}%; width: {{ b.width }}%"></div></div>
+            <span class="small">{{ b.start | short_date }} – {{ b.finish | short_date }}</span></td></tr>
+    {% endfor %}
+  </table>
+  <p class="small">Orange = critical path. {{ method }}</p>
+
+  <h2>{{ L('risk_by_activity') }}</h2>
+  <table>
+    <thead><tr><th>{{ L('work_item') }}</th><th>{{ L('dates') }}</th><th class="num">{{ L('target') }}</th><th>{{ L('risk') }}</th><th>{{ L('why') }}</th></tr></thead>
+    <tbody>{% for r in risk_rows %}
+      <tr><td><span class="id">{{ r.activity_id }}</span> {{ r.name }}{% if r.critical %}<span class="flag crit">critical</span>{% endif %}</td>
+          <td>{{ r.start | short_date }} – {{ r.finish | short_date }}<br><span class="small">{{ r.duration_days }} working days · float {{ r.float_days }}</span></td>
+          <td class="num">{{ r.rate | amount(r.unit) }}/day</td>
+          <td>{{ r.level }} · {{ '%.0f' | format(r.score) }}</td>
+          <td class="reasons">{{ r.reasons | join('; ') if r.reasons else '—' }}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+
+  <h2>{{ L('work_items') }}</h2>
+  <table>
+    <thead><tr><th>{{ L('id') }}</th><th>{{ L('work_item') }}</th><th class="num">{{ L('total') }}</th><th class="num">{{ L('duration') }}</th>
+      <th>{{ L('starts_after') }}</th><th>{{ L('engineer') }}</th></tr></thead>
+    <tbody>{% for i in plan['items'] %}
+      <tr><td class="id">{{ i.id }}</td>
+          <td>{{ i.name }}{% for f in i.flags %}<span class="flag">{{ f.replace('_', ' ') }}</span>{% endfor %}</td>
+          <td class="num">{% if i.total_quantity %}{{ i.total_quantity | amount(i.unit) }}{% else %}100%{% endif %}</td>
+          <td class="num">{{ i.duration_days }}</td>
+          <td>{{ i.predecessors | join(', ') if i.predecessors else '—' }}</td>
+          <td>{{ names.get(i.assignee, i.assignee) if i.assignee else '—' }}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+
+  <h2>{{ L('daily_targets') }}</h2>
+  <table>
+    <thead><tr><th>{{ L('id') }}</th><th>{{ L('work_item') }}</th><th class="num">{{ L('target') }}</th>
+      <th class="num">{{ L('by_end_of_day') }}</th><th>{{ L('day') }}</th><th>{{ L('engineer') }}</th></tr></thead>
+    <tbody>{% for day, tasks in days %}
+      <tr class="day-head"><td colspan="6">{{ day | long_date }}</td></tr>
+      {% for t in tasks %}
+      <tr><td class="id">{{ t.activity_id }}</td><td>{{ t.activity_name }}{% if t.carried_over %}<span class="flag">carried over</span>{% endif %}</td>
+          <td class="num">{{ t.target | amount(t.unit) }}</td><td class="num">{{ t.cumulative_target | amount(t.unit) }}</td>
+          <td class="num">{{ t.day_number }}/{{ t.days_total }}</td>
+          <td>{{ names.get(t.assignee, t.assignee) if t.assignee else '—' }}</td></tr>
+      {% endfor %}
+    {% endfor %}</tbody>
+  </table>
+</section>
+</body></html>

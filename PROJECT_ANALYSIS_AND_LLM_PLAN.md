@@ -60,7 +60,7 @@ v1 failures came from two causes: (1) when a report had **no** activity codes, t
 ### Other measured results
 - **Spark SQL job:** 2,000,004 report rows aggregated in 15.9 s (≈ 126 k rows/s), local mode, existing Spark 3.5.0 + Java 8.
 - **Delay model (XGBoost, synthetic hold-out of 1,200 rows):** ROC-AUC 0.946, accuracy 0.869, F1 0.88, delay-days MAE 3.23.
-- **Tests:** 112 unit/API tests pass. 3 live tests run against the real models with `pytest -m live` (text report, rendered report image, site plan).
+- **Tests:** 144 unit/API tests pass (32 of them added with the day-wise planning workflow, its live-run fixes, the code-review fixes, the real-DPR fixes and the PDF day sheets). 3 live tests run against the real models with `pytest -m live` (text report, rendered report image, site plan).
 
 ### Site plans and quantity-based progress (added 16 Nov 2026)
 
@@ -86,6 +86,94 @@ Measured on `data/samples/site_plan.png` (synthetic 2000×1400 layout, `qwen3-vl
 Quantity reports, real text model, final run: "laid 45 m of pipe today" → `quantity_today = 45` → 202.5 m approved + 45 m = 247.5 m = **55 %** (flagged for review, arithmetic shown). Before the prompt fix, the model copied 45 into the cumulative field as well, and code now also guards against that.
 
 Activity suggestions after the matching fixes: road → A112 *Site access road* (0.81), drains → A111 *Drainage and stormwater lines* (0.78), plot → A100 *Site preparation*. Building areas → *needs mapping* (the manager chooses foundation, slab, etc.).
+
+### Day-wise planning workflow and role-based screens (added 23 Nov 2026)
+
+Requested workflow:
+1. The manager submits the DPR, and the AI analyses it into a day-wise plan with a risk analysis.
+2. The manager checks the plan and gives it to the engineers.
+3. Engineers follow the plan and submit day reports.
+4. The AI verifies each day report against the plan and prepares the next plan.
+
+Each role now gets its own screens: engineer (My day, My reports), manager (Project DPR, Day plans, review and analysis), admin (adds Users), viewer (read-only). Design and API are in `docs/architecture.md` and `docs/data-contracts.md`; the code is in `backend/app/planning.py`.
+
+**The model only reads, and the code plans.** From a DPR the model copies work items, quantities, units, stated durations, daily outputs and the stated sequence. Code then works out everything else:
+- **Durations:** quantity ÷ output, the stated duration, or 10 working days flagged as assumed.
+- **Sequence:** the stated sequence; if none is stated, the usual construction order, flagged.
+- **Dates and targets:** CPM dates on a 5/6/7-day week, and even daily targets.
+- **Risk and checks:** a risk analysis with stated reasons, and the plan check of each day report (met / ahead / partly done / no progress / not reported / not in the plan).
+- **Re-plans:** shortfalls are carried forward, and the plan's rate is compared with the output the site has achieved.
+
+The model reads day reports without seeing the day's targets, so it cannot copy the plan into the report.
+
+Measured on `data/samples/sample_dpr.txt`, a one-page DPR with 9 BOQ items (`qwen3:4b-instruct`, CPU):
+
+| Check | Result |
+|---|---|
+| DPR reading time | 199 s on mains power; the identical request took > 600 s on battery (Windows throttles the CPU), so DPRs are best read while plugged in |
+| Work items | 9 / 9, quantities and units correct |
+| Durations | 9 / 9 correct (8 of them from quantity ÷ output or a stated duration in weeks; kerbs had neither, so 10 days were assumed and flagged) |
+| Stated sequence | 5 / 5 links found; **1 invented** (road markings "after DBM", not in the DPR) → fixed with `planning.ground_sequence`: a stated sequence is kept only if the item's line in the document contains a sequence word, otherwise the usual order is used and flagged |
+| Plan | 98 working days, finishes 7 days before the DPR completion date; critical path clearing → excavation → drain → GSB → WMM → DBM → markings |
+| Whole units | "1 nos box culvert" over 30 days produced 0.03 nos/day targets → items counted in a few whole units are now planned in % per day |
+
+Day report (`data/samples/sample_day_report.txt`, engineer, battery power):
+- "1,050 sqm cleared today" was read correctly. The plan check gave site clearing 1,050 of 1,200 m² (88 %): *partly done*. "Excavation not started" was not turned into progress, and excavation was not planned for that day.
+- The report has no date, and the model returned **09/11/2026, the example date in the prompt**. This affected every report type. It is fixed with `pipeline.ground_dates`: a date is kept only if it is printed in the document. Otherwise the plan day the engineer chose is used, or, for other uploads, the upload date, flagged for review.
+- In 1 of 2 identical runs the model **looped until the 2,048-token limit** (CPU inference is not bit-for-bit deterministic). A cut-off answer is now retried once with a "be brief, never repeat an entry" instruction; a second cut-off still fails with the clear message.
+- In the third run the model said site clearing was **100 %** done, while the report only says "1,050 sqm cleared today". The plan check was still right, because it uses the quantity, and the report was flagged. `pipeline.ground_progress` now keeps a percentage only if it is written in the document ("60%", "60 percent"), or, for 100 / 0, if the activity's own lines say completed / not started. Otherwise progress comes from the quantity, here 10.9 %. Checked against the golden set before enabling it: all 42 expected progress values are written in their documents, so no correct value is lost.
+- The model did not attach the "1.5 hours lost waiting for barricades" delay to an activity as an issue.
+
+**Code review of the workflow (23 Nov 2026).** The review found 10 problems. All of them are fixed, each with a test:
+
+| Problem | Fix |
+|---|---|
+| Approving with an invalid engineer replaced the schedule, but the plan stayed a draft | All checks run before anything is changed |
+| Approving one plan marked another *draft* plan's tasks as superseded | Only tasks of approved or superseded plans are superseded |
+| A deleted or demoted user kept their rights until the token expired | The role is read from the database on every request |
+| A second DPR's W01, W02 … took over the first DPR's activities and their progress | New items whose ID belongs to a *different* activity are renumbered; the same name keeps its ID (a revised DPR); approval refuses a clash |
+| An automatic re-plan replaced a draft re-plan the manager had edited | Edited drafts are kept; *Re-plan now* asks before replacing one |
+| Re-plans could assign work to a deleted engineer | Assignees who are no longer engineers are dropped when a plan is built or approved |
+| A late report for a past day was compared with today's approved progress | The check uses the day's own quantity ("… today"), or the progress reported before that day |
+| Printed dates such as "16-Nov-2026" and "2026/11/16" were treated as invented | The date pattern now covers every format the parser accepts |
+| A non-numeric quantity in the plan editor gave a server error | 422 with a clear message |
+| The password-reset form closed even when the reset failed | It closes only on success |
+
+**First real upload (23 Nov 2026).** A 65-page PDF was uploaded as the DPR: the "Planning for Kaleshwaram Project" chapter of an audit report. It ran for about 10 minutes and then failed with "No work items were found". Four causes, four fixes:
+
+| Cause | Fix |
+|---|---|
+| The file is narrative about the project (costs, water volumes), not a scope of work or BOQ | A quick check runs before the model is called. It counts quantities and durations of work per 1,000 characters: 0.4 overall and 2.9 in the best section here, against 17.2 for a real BOQ section. The file is stopped in 15 s with an explanation and a **Read it anyway** option; a long DPR with even one BOQ section always passes. |
+| Only the first 20 pages of any PDF were loaded | Pages with a text layer are now all read (up to 400); the 20-page limit applies only to scanned pages, which need OCR |
+| Only the first 8 sections went to the model, so a BOQ later in the file was never seen | The 8 sections with the most quantities and durations are read, wherever they are |
+| The two image-only cover pages went to the vision model (minutes each) | Image-only pages are skipped in *Automatic* mode when the rest of the PDF has text, and the warning says so |
+
+The empty result now also says which pages were read, gives the model's own summary of the document, and says what to upload instead.
+
+**Second real upload.** A 125-page PDF passed the quick check, the model read 8 sections for 712 s, and then concluded: "…a Request for Proposal (RFP) for consultancy services… there is no DPR, Bill of Quantities, or work programme". Tender texts are full of "within 30 days" and "24 months", which the check counted as work. Two fixes:
+- The check now counts only construction quantities (m³, m², m, nos, t …). Measured overall / best section: real BOQs and estimates 3.3–4.8 / 5.2–25.4, audit report 0.2 / 1.4, RFP 0.3 / 4.7.
+- A heuristic alone cannot safely separate the RFP from a short BOQ annex, so the model now decides early: the 2 sections with the most quantities are read first, and if they hold no work items the job stops in 1–2 minutes instead of about 12.
+
+**Productivity norms.** Real BOQs give quantities but rarely a daily output, so most items used to get the assumed 10 days. A table of typical one-crew outputs (earthwork 250 m³/day, GSB 1,000 m²/day, kerbs 80 m/day, reinforcement 2 t/day …, in `planning.PRODUCTIVITY_NORMS`) now gives an *estimated* duration. Each one is flagged in the plan and in the risk analysis for the manager to confirm the crew count.
+
+### Printed day-wise plans and filled day sheets (added 25 Nov 2026)
+
+There are three PDFs, built as HTML (Jinja2) and printed by headless Edge (`app/plan_pdf.py`, `app/templates/`):
+- the engineer's **day sheet**, with empty *Done today* / *Remarks* columns to fill in by hand and a printed sheet code;
+- a **look-ahead** of up to 31 days;
+- the full **plan report**.
+
+Labels are English, optionally with Hindi or Telugu underneath. A browser was chosen over a PDF library because it shapes Indic scripts correctly with Windows' Nirmala UI font and needs no install (pip was unreliable on the intercepting network). Each PDF prints in about 2 s. The Hindi and Telugu labels should be checked by a native speaker.
+
+A photo of a filled day sheet is accepted as the day report. OCR finds the sheet code (`IS-<plan>-<date>-<engineer>`), which sets the day and the engineer, and the page goes to the vision model with an instruction to read only the handwriting. Because the targets are printed on the sheet, an amount equal to its printed target is flagged for the manager.
+
+Live check (real day sheet printed at 200 dpi, "17" and "2" written in the *Done today* column in a handwriting font, photo slightly rotated, `qwen3-vl:4b-instruct`, 230 s):
+- Both handwritten amounts were read with the right units.
+- The printed targets (18.67 m³ and 2.13 nos) were **not** copied.
+- The plan check gave 91 % and 94 %, *partly done*.
+- The handwritten remark "pump down 1 hr" was not picked up as an issue.
+
+Real handwriting on a crumpled sheet will be harder, so the review step stays essential.
 
 ### Phase checklist
 

@@ -1,0 +1,54 @@
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  @page { size: A4; margin: 11mm 11mm 13mm; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif; font-size: 10pt; color: #111; }
+  .tr { display: block; font-family: 'Nirmala UI', 'Segoe UI', sans-serif; font-size: 7.5pt; font-weight: 400; color: #555; }
+  .page { page-break-after: always; }
+  .page:last-child { page-break-after: auto; }
+  .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+          border-bottom: 2.5px solid #1d3f8f; padding-bottom: 6px; margin-bottom: 8px; }
+  .brand { font-size: 8.5pt; font-weight: 700; letter-spacing: 1.5px; color: #1d3f8f; text-transform: uppercase; }
+  h1 { margin: 2px 0 0; font-size: 17pt; }
+  h2 { margin: 12px 0 5px; font-size: 11.5pt; color: #1d3f8f; }
+  .project { margin-top: 2px; font-size: 10pt; color: #333; }
+  .code { font-family: Consolas, 'Courier New', monospace; font-size: 13pt; font-weight: 700; letter-spacing: .5px;
+          border: 2px solid #111; padding: 3px 8px; white-space: nowrap; }
+  .small { font-size: 7.5pt; color: #555; }
+  .right { text-align: right; }
+  table { width: 100%; border-collapse: collapse; page-break-inside: auto; }
+  tr { page-break-inside: avoid; }
+  th, td { border: 1px solid #9aa3b5; padding: 4px 6px; vertical-align: top; text-align: left; }
+  th { background: #e9eef7; font-size: 8pt; font-weight: 700; }
+  .info th { width: 15%; }
+  .info td { width: 35%; }
+  .num { white-space: nowrap; text-align: right; }
+  .id { font-weight: 700; color: #1d3f8f; white-space: nowrap; }
+  .fill { height: 14mm; min-width: 26mm; background: #fff; }
+  .flag { display: inline-block; margin-left: 4px; padding: 0 5px; border: 1px solid #b07400; border-radius: 6px;
+          font-size: 7.5pt; color: #8a5a00; }
+  .crit { border-color: #b3261e; color: #b3261e; }
+  ul { margin: 4px 0 0 16px; padding: 0; }
+  li { margin: 2px 0; }
+  .lines { border: 1px solid #9aa3b5; height: 20mm; margin-top: 3px;
+           background: repeating-linear-gradient(#fff 0 6.4mm, #c9cfdb 6.4mm 6.6mm); }
+  .two { display: flex; gap: 10px; }
+  .two > div { flex: 1; }
+  .sign { display: flex; gap: 14px; margin-top: 14px; }
+  .sign > div { flex: 1; border-top: 1px solid #111; padding-top: 3px; font-size: 8.5pt; }
+  .foot { margin-top: 10px; padding-top: 5px; border-top: 1px solid #c9cfdb; display: flex; justify-content: space-between;
+          gap: 10px; font-size: 7.5pt; color: #444; }
+  .empty { padding: 14px; border: 1px dashed #9aa3b5; text-align: center; color: #555; }
+  .day-head td { background: #f4f6fb; font-weight: 700; }
+  .stats { display: flex; gap: 8px; margin: 6px 0; }
+  .stats > div { flex: 1; border: 1px solid #9aa3b5; padding: 6px 8px; }
+  .stats strong { display: block; font-size: 13pt; }
+  .check { margin: 3px 0; padding: 4px 7px; border-left: 3px solid #b07400; background: #fff8e8; }
+  .check.high { border-color: #b3261e; background: #fdecea; }
+  .check.low { border-color: #9aa3b5; background: #f4f6fb; }
+  .bars td { padding: 3px 6px; }
+  .track { position: relative; height: 10px; background: #eef1f6; }
+  .bar { position: absolute; top: 1px; bottom: 1px; background: #4f7fd8; }
+  .bar.critical { background: #d98e04; }
+  .reasons { font-size: 8pt; color: #333; }
+</style>

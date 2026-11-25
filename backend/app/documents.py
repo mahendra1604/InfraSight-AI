@@ -13,6 +13,7 @@ import io
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,7 +26,8 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", "
 SCHEDULE_EXTENSIONS = {".csv", ".xlsx", ".xlsm"}
 MIN_PAGE_TEXT = 40          # fewer characters than this => treat the PDF page as scanned
 MIN_OCR_TEXT = 60           # OCR output shorter than this => use the vision model instead
-MAX_PDF_PAGES = 20
+MAX_PDF_PAGES = 20          # scanned pages (OCR / vision model: seconds to minutes each)
+MAX_TEXT_PDF_PAGES = 400    # pages with a text layer (milliseconds each)
 
 
 @dataclass
@@ -157,19 +159,49 @@ def _looks_like_document(text: str) -> bool:
     return len(text.strip()) >= MIN_OCR_TEXT and bool(re.search(r"\d", text))
 
 
+# Printed on every InfraSight day sheet (plan_pdf.sheet_code): IS-<plan>-<yyyymmdd>-<username>.
+# OCR may read I as 1 or l and S as 5, so those are accepted.
+DAY_SHEET_CODE = re.compile(r"\b[I1l][S5]\s*-\s*(\d{1,6})\s*-\s*(\d{8})\s*-\s*([A-Za-z0-9._-]{2,40})")
+
+
+def looks_like_day_sheet(text: str) -> bool:
+    lowered = (text or "").lower()
+    return bool(DAY_SHEET_CODE.search(text or "")) or ("day sheet" in lowered and "done today" in lowered)
+
+
+def find_day_sheet(doc: "Document") -> Optional[dict]:
+    """Plan, day and engineer of a photographed / scanned InfraSight day sheet, from its printed code."""
+    for page in doc.pages:
+        match = DAY_SHEET_CODE.search(page.text or "")
+        if match:
+            try:
+                day = datetime.strptime(match.group(2), "%Y%m%d").date().isoformat()
+            except ValueError:
+                day = None
+            return {"plan_id": int(match.group(1)), "date": day, "engineer": match.group(3).lower(), "page": page.number}
+    return None
+
+
+def _jpeg(image, raw: bytes | None) -> bytes:
+    if raw is not None:
+        return raw
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, "JPEG", quality=92)
+    return buffer.getvalue()
+
+
 def _image_page(number: int, image, raw: bytes | None, mode: str, warnings: list[str]) -> Page:
     """OCR first (fast on CPU); fall back to the vision model."""
     if mode != "vision":
         text, confidence = ocr_image(image)
+        if mode == "auto" and looks_like_day_sheet(text):
+            # A filled day sheet: the handwriting needs the vision model. The OCR text is kept to read the sheet code.
+            return Page(number, text=text, image=_jpeg(image, raw), method="vision", ocr_confidence=confidence)
         if _looks_like_document(text) or mode == "text":
             if mode == "text" and not text.strip():
                 warnings.append(f"Page {number}: OCR found no text.")
             return Page(number, text=text, method="ocr", ocr_confidence=confidence)
-    if raw is None:
-        buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, "JPEG", quality=92)
-        raw = buffer.getvalue()
-    return Page(number, image=raw, method="vision")
+    return Page(number, image=_jpeg(image, raw), method="vision")
 
 
 def load_document(filename: str | None, content_type: str | None, data: bytes, mode: str = "auto") -> Document:
@@ -201,10 +233,11 @@ def load_document(filename: str | None, content_type: str | None, data: bytes, m
             raise UnsupportedDocument(f"The PDF could not be read: {exc}") from exc
         pages = []
         total = len(reader.pages)
-        if total > MAX_PDF_PAGES:
-            warnings.append(f"Only the first {MAX_PDF_PAGES} of {total} pages were analysed.")
+        if total > MAX_TEXT_PDF_PAGES:
+            warnings.append(f"Only the first {MAX_TEXT_PDF_PAGES} of {total} pages were read.")
         pdfium_doc = None
-        for index in range(min(total, MAX_PDF_PAGES)):
+        image_pages, not_scanned = 0, []
+        for index in range(min(total, MAX_TEXT_PDF_PAGES)):
             try:
                 text = reader.pages[index].extract_text() or ""
             except Exception:
@@ -212,6 +245,12 @@ def load_document(filename: str | None, content_type: str | None, data: bytes, m
             if len(text.strip()) >= MIN_PAGE_TEXT and mode != "vision":
                 pages.append(Page(index + 1, text=text, method="text"))
                 continue
+            if image_pages >= MAX_PDF_PAGES:   # OCR / vision are slow: only the first MAX_PDF_PAGES scanned pages
+                not_scanned.append(index + 1)
+                if text.strip():
+                    pages.append(Page(index + 1, text=text, method="text"))
+                continue
+            image_pages += 1
             try:
                 import pypdfium2 as pdfium
 
@@ -223,6 +262,9 @@ def load_document(filename: str | None, content_type: str | None, data: bytes, m
                     pages.append(Page(index + 1, text=text, method="text"))
                 continue
             pages.append(_image_page(index + 1, image, None, mode, warnings))
+        if not_scanned:
+            warnings.append(f"Only the first {MAX_PDF_PAGES} scanned pages were read with OCR; {len(not_scanned)} more scanned "
+                            f"page(s) were skipped (from page {not_scanned[0]}). Upload those pages separately if they matter.")
         return Document("pdf", pages, warnings)
     if kind == "image":
         from PIL import Image, ImageOps, UnidentifiedImageError
