@@ -120,6 +120,14 @@ def short_date(iso: Optional[str]) -> str:
     return date.fromisoformat(iso).strftime("%d %b %Y") if iso else "—"
 
 
+def date_range(start: Optional[str], finish: Optional[str]) -> str:
+    """Compact: '14 Dec – 25 Dec 2026', or '28 Dec 2026 – 08 Jan 2027' across years."""
+    if not start or not finish:
+        return "—"
+    a, b = date.fromisoformat(start), date.fromisoformat(finish)
+    return f"{a:%d %b} – {b:%d %b %Y}" if a.year == b.year else f"{a:%d %b %Y} – {b:%d %b %Y}"
+
+
 def sheet_code(plan_id: Optional[int], day: date, username: Optional[str]) -> str:
     """Printed on every day sheet. A photo of a filled sheet is recognised by it (documents.DAY_SHEET_CODE)."""
     return f"IS-{plan_id or 0}-{day:%Y%m%d}-{username or 'unassigned'}"
@@ -127,6 +135,7 @@ def sheet_code(plan_id: Optional[int], day: date, username: Optional[str]) -> st
 
 _env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=select_autoescape(["html"]))
 _env.filters.update(amount=lambda v, u: amount(v, u), unit=pretty_unit, long_date=long_date, short_date=short_date)
+_env.globals.update(date_range=date_range)
 
 
 def _render(template: str, lang: str, **context: Any) -> str:
@@ -155,8 +164,8 @@ def _plan_context(plan_ids: set[int]) -> tuple[dict[int, WorkPlan], dict[tuple[i
     return plans, risk
 
 
-def _project_name() -> str:
-    return planning.project_name() or "Riverside Infrastructure"
+def _project_name(project_id: Optional[int]) -> str:
+    return planning.project_name(project_id) or "InfraSight project"
 
 
 def _watch_outs(tasks: list[dict[str, Any]], risk: dict) -> list[str]:
@@ -173,14 +182,14 @@ def _watch_outs(tasks: list[dict[str, Any]], risk: dict) -> list[str]:
     return out[:6]
 
 
-def day_sheets_data(day: date, assignee: Optional[str]) -> list[dict[str, Any]]:
+def day_sheets_data(project_id: int, day: date, assignee: Optional[str]) -> list[dict[str, Any]]:
     """One sheet per engineer with tasks on `day` (or only `assignee`'s sheet, even when empty)."""
-    view = planning.day_view(day, assignee)
+    view = planning.day_view(project_id, day, assignee)
     tasks = view["tasks"] + ([] if assignee else view["other_tasks"])
     names = _display_names()
     plans, risk = _plan_context({t["plan_id"] for t in tasks} | ({view["plan"]["id"]} if view["plan"] else set()))
     with db.session() as s:
-        upcoming = planning._valid_tasks(s, after=day.isoformat())
+        upcoming = planning._valid_tasks(s, project_id, after=day.isoformat())
     groups: dict[Optional[str], list[dict]] = defaultdict(list)
     for t in tasks:
         groups[t["assignee"]].append(t)
@@ -208,11 +217,11 @@ def day_sheets_data(day: date, assignee: Optional[str]) -> list[dict[str, Any]]:
     return sheets
 
 
-def lookahead_data(start: date, days: int, assignee: Optional[str]) -> dict[str, Any]:
+def lookahead_data(project_id: int, start: date, days: int, assignee: Optional[str]) -> dict[str, Any]:
     end = start + timedelta(days=days - 1)
     names = _display_names()
     with db.session() as s:
-        tasks = [planning.task_dict(t) for t in planning._valid_tasks(s, after=(start - timedelta(days=1)).isoformat())
+        tasks = [planning.task_dict(t) for t in planning._valid_tasks(s, project_id, after=(start - timedelta(days=1)).isoformat())
                  if t.work_date <= end.isoformat() and (assignee is None or t.assignee == assignee)]
     plans, risk = _plan_context({t["plan_id"] for t in tasks})
     by_engineer: dict[Optional[str], dict[str, list]] = defaultdict(lambda: defaultdict(list))
@@ -230,8 +239,8 @@ def lookahead_data(start: date, days: int, assignee: Optional[str]) -> dict[str,
             "plan_title": plan.title if plan else "—", "plan_id": plan.id if plan else None}
 
 
-def plan_report_data(plan_id: int) -> dict[str, Any]:
-    plan = planning.get_plan(plan_id)
+def plan_report_data(plan_id: int, project_id: Optional[int] = None) -> dict[str, Any]:
+    plan = planning.get_plan(plan_id, project_id=project_id)
     risk = plan["risk"] or {"summary": {}, "checks": [], "activities": [], "method": ""}
     summary = risk["summary"]
     start, finish = date.fromisoformat(summary["start"]), date.fromisoformat(summary["finish"])
@@ -254,16 +263,18 @@ def plan_report_data(plan_id: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Rendering and printing
 # ---------------------------------------------------------------------------
-def day_sheets_html(day: date, assignee: Optional[str], lang: str = "en") -> str:
-    return _render("day_sheet.html", lang, project=_project_name(), sheets=day_sheets_data(day, assignee))
+def day_sheets_html(project_id: int, day: date, assignee: Optional[str], lang: str = "en") -> str:
+    return _render("day_sheet.html", lang, project=_project_name(project_id), sheets=day_sheets_data(project_id, day, assignee))
 
 
-def lookahead_html(start: date, days: int, assignee: Optional[str], lang: str = "en") -> str:
-    return _render("lookahead.html", lang, project=_project_name(), **lookahead_data(start, days, assignee))
+def lookahead_html(project_id: int, start: date, days: int, assignee: Optional[str], lang: str = "en") -> str:
+    return _render("lookahead.html", lang, project=_project_name(project_id),
+                   **lookahead_data(project_id, start, days, assignee))
 
 
-def plan_report_html(plan_id: int, lang: str = "en") -> str:
-    return _render("plan_report.html", lang, project=_project_name(), **plan_report_data(plan_id))
+def plan_report_html(plan_id: int, lang: str = "en", project_id: Optional[int] = None) -> str:
+    data = plan_report_data(plan_id, project_id)
+    return _render("plan_report.html", lang, project=_project_name(data["plan"]["project_id"]), **data)
 
 
 def find_browser() -> Optional[str]:

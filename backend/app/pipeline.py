@@ -7,18 +7,19 @@ import json
 import logging
 import re
 import time
-from datetime import date
+from types import SimpleNamespace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy import select
 
-from app import db, planning, quantities, qwen_service, site_model
+from app import db, planning, quantities, qwen_service, site_model, storage
 from app.config import settings
-from app.db import Activity, AnalysisJob, Report, utcnow
+from app.db import Activity, AnalysisJob, Project, ProjectMember, Report, User, WorkPlan, utcnow
 from app.documents import (Document, UnsupportedDocument, chunk_text_pages, find_day_sheet, load_document, load_plan_pages,
                            looks_like_day_sheet)
-from app.matching import ActivityMatcher
+from app.matching import ActivityMatcher, MatchResult
 
 log = logging.getLogger("infrasight.pipeline")
 
@@ -31,19 +32,15 @@ def _job_lock() -> asyncio.Lock:
     return _job_locks.setdefault(id(asyncio.get_running_loop()), asyncio.Lock())
 
 
-def store_upload(data: bytes, filename: str) -> tuple[str, Path]:
+def store_upload(data: bytes, filename: str, content_type: str | None = None) -> tuple[str, str]:
+    """(sha256, storage key)"""
     sha256 = hashlib.sha256(data).hexdigest()
-    folder = settings.upload_dir / sha256[:2]
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{sha256}{Path(filename or '').suffix.lower()[:10]}"
-    if not path.exists():
-        path.write_bytes(data)
-    return sha256, path
+    return sha256, storage.save(data, f"{sha256}{Path(filename or '').suffix.lower()[:10]}", content_type, folder=sha256[:2])
 
 
 def job_to_dict(job: AnalysisJob) -> dict[str, Any]:
     return {
-        "id": job.id, "filename": job.filename, "status": job.status, "stage": job.stage, "method": job.method,
+        "id": job.id, "project_id": job.project_id, "filename": job.filename, "status": job.status, "stage": job.stage, "method": job.method,
         "model": job.model, "mode": job.mode, "instruction": job.instruction, "error": job.error,
         "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at,
         "duration_s": job.duration_s, "created_by": job.created_by, "sha256": job.sha256,
@@ -52,23 +49,27 @@ def job_to_dict(job: AnalysisJob) -> dict[str, Any]:
     }
 
 
-def find_existing_job(sha256: str, instruction: str, mode: str, purpose: str = "report") -> AnalysisJob | None:
+def find_existing_job(sha256: str, instruction: str, mode: str, purpose: str = "report",
+                      project_id: int | None = None) -> AnalysisJob | None:
     with db.session() as s:
         purpose_filter = AnalysisJob.purpose == purpose if purpose != "report" else \
             (AnalysisJob.purpose == "report") | AnalysisJob.purpose.is_(None)
         return s.scalar(
             select(AnalysisJob)
-            .where(AnalysisJob.sha256 == sha256, AnalysisJob.status.in_(["queued", "running", "done"]),
+            .where(AnalysisJob.project_id == project_id, AnalysisJob.sha256 == sha256,
+                   AnalysisJob.status.in_(["queued", "running", "done"]),
                    AnalysisJob.instruction == instruction, AnalysisJob.mode == mode, purpose_filter)
             .order_by(AnalysisJob.id.desc()).limit(1))
 
 
 def create_job(data: bytes, filename: str, content_type: str | None, instruction: str, mode: str, user: str | None,
-               purpose: str = "report", work_date: str | None = None, options: dict[str, Any] | None = None) -> AnalysisJob:
-    sha256, path = store_upload(data, filename)
+               purpose: str = "report", work_date: str | None = None, options: dict[str, Any] | None = None,
+               project_id: int | None = None) -> AnalysisJob:
+    sha256, key = store_upload(data, filename, content_type)
+    waiting = "Waiting for the AI reader" if settings.ai_worker == "remote" else "Waiting for the model"
     with db.session() as s:
-        job = AnalysisJob(filename=filename or "upload", content_type=content_type, sha256=sha256, stored_path=str(path),
-                          instruction=instruction, mode=mode, status="queued", stage="Waiting for the model",
+        job = AnalysisJob(project_id=project_id, filename=filename or "upload", content_type=content_type, sha256=sha256, stored_path=key,
+                          instruction=instruction, mode=mode, status="queued", stage=waiting,
                           created_by=user, created_at=utcnow(), purpose=purpose, work_date=work_date,
                           options_json=json.dumps(options) if options else None)
         s.add(job)
@@ -159,17 +160,35 @@ def _locate_page(entry: dict[str, Any], doc: Document) -> int | None:
     return None
 
 
+def _prematched(found: Any, by_id: dict[str, Any]) -> MatchResult | None:
+    """A match made by the AI reader, if it is well formed and points at an activity of this project."""
+    if not isinstance(found, dict) or "status" not in found:
+        return None
+    if found.get("activity_id") is not None and found["activity_id"] not in by_id:
+        return None
+    try:
+        return MatchResult(activity_id=found.get("activity_id"), activity_name=found.get("activity_name"),
+                           score=float(found.get("score") or 0), method=str(found.get("method") or "reader"),
+                           status=str(found["status"]), candidates=list(found.get("candidates") or []),
+                           notes=list(found.get("notes") or []))
+    except (TypeError, ValueError):
+        return None
+
+
 def persist_reports(job: AnalysisJob, extraction: dict[str, Any], method: str) -> tuple[list[dict], list[dict]]:
     """Match entries to activities and create pending reports. Returns (created, skipped)."""
     created: list[dict] = []
     skipped: list[dict] = []
     model = extraction.get("meta", {}).get("model")
     with db.session() as s:
-        activities = list(s.scalars(select(Activity).order_by(Activity.id)))
-        by_id = {a.id: a for a in activities}
-        matcher = ActivityMatcher([(a.id, a.name) for a in activities])
+        activities = list(s.scalars(select(Activity).where(Activity.project_id == job.project_id).order_by(Activity.id)))
+        by_id = {a.id: a for a in activities}   # reports only ever match the job's own project
+        matcher = None
         for entry in extraction.get("entries", []):
-            match = matcher.match(entry)
+            match = _prematched(entry.get("match"), by_id)   # the AI reader (laptop) matched with its own model
+            if match is None:
+                matcher = matcher or ActivityMatcher([(a.id, a.name) for a in activities])
+                match = matcher.match(entry)
             entry["match"] = match.to_dict()
             summary = {"activity_text": entry.get("activity_text"), "activity_id": match.activity_id,
                        "progress": entry.get("progress"), "match_status": match.status, "score": match.score}
@@ -241,7 +260,7 @@ def persist_reports(job: AnalysisJob, extraction: dict[str, Any], method: str) -
             if entry.get("issue") and entry["issue"].lower() not in text.lower():
                 text = f"{text} — Issue: {entry['issue']}"
             report = Report(
-                activity_id=match.activity_id, text=text[:5000], progress=float(progress), reporting_date=reporting_date,
+                project_id=job.project_id, activity_id=match.activity_id, text=text[:5000], progress=float(progress), reporting_date=reporting_date,
                 status="pending", source=f"AI ({method}) · {job.filename}", issue=entry.get("issue"),
                 extracted_activity=entry.get("activity_text"), match_score=match.score, match_method=match.method,
                 match_status=match.status, candidates_json=json.dumps(match.candidates), model=model, job_id=job.id,
@@ -301,56 +320,153 @@ async def extract_document(filename: str, content_type: str | None, data: bytes,
     return doc, extraction, warnings
 
 
+def announce(job_id: int) -> None:
+    """Tell the people concerned that a job finished: managers about drafts and day reports, the uploader about failures."""
+    from app import notify
+
+    try:
+        with db.session() as s:
+            job = s.get(AnalysisJob, job_id)
+            uploader = s.scalar(select(User).where(User.username == job.created_by)) if job.created_by else None
+        pid, code = job.project_id, planning.project_code(job.project_id)
+        result = json.loads(job.result_json) if job.result_json else {}
+        name = uploader.display_name if uploader else (job.created_by or "Someone")
+        if job.status == "failed":
+            what = {"dpr": "DPR", "plan": "site plan", "daily": "day report", "status": "site progress report"}.get(job.purpose, "report")
+            notify.send(pid, [job.created_by], "job_failed", f"{code}: the {what} {job.filename} could not be read",
+                        (job.error or "")[:400], "My day" if job.purpose == "daily" else "Project DPR")
+        elif job.purpose == "dpr":
+            plan = result.get("plan") or {}
+            notify.send(pid, notify.managers(pid) + [job.created_by], "plan_draft", f"{code}: draft plan #{plan.get('id')} is ready",
+                        f"{plan.get('items')} work items from {job.filename}, {plan.get('start_date')} → {plan.get('finish_date')}. "
+                        "Check the risk analysis, assign engineers and approve it.", f"Day plans?plan={plan.get('id')}")
+        elif job.purpose in ("daily", "status"):
+            verification = result.get("verification") or {}
+            created = len(result.get("created_reports", []))
+            day = job.work_date or ""
+            notify.send(pid, notify.managers(pid, exclude=job.created_by), "day_report",
+                        f"{code}: {name}'s {'day report' if job.purpose == 'daily' else 'site progress report'}"
+                        + (f" for {date.fromisoformat(day):%d %b}" if day else ""),
+                        (verification.get("message") or "") + f" {created} value(s) wait for review.", "Report review")
+        elif job.purpose == "plan":
+            notify.send(pid, [job.created_by], "plan_read", f"{code}: the site plan {job.filename} was read",
+                        "Check the quantity take-off on Site plans.", "Site plans")
+    except Exception:   # a message must never change the job's outcome
+        log.exception("announcing job %s failed", job_id)
+
+
+def _sheet_project(plan_id: int, job: AnalysisJob) -> dict[str, Any] | None:
+    """The project of a scanned day sheet's plan, when it is not the job's project and the uploader is on its team."""
+    with db.session() as s:
+        plan = s.get(WorkPlan, plan_id)
+        if not plan or plan.project_id is None or plan.project_id == job.project_id:
+            return None
+        uploader = s.scalar(select(User).where(User.username == job.created_by))
+        if not uploader or (uploader.role != "admin" and not s.get(ProjectMember, (plan.project_id, job.created_by))):
+            return None
+        project = s.get(Project, plan.project_id)
+        return {"id": project.id, "code": project.code, "name": project.name} if project else None
+
+
+def job_info(job: AnalysisJob) -> dict[str, Any]:
+    """What a reader needs to read a job's file."""
+    return {"id": job.id, "purpose": job.purpose or "report", "filename": job.filename, "content_type": job.content_type,
+            "mode": job.mode, "instruction": job.instruction or "", "work_date": job.work_date, "project_id": job.project_id,
+            "options": json.loads(job.options_json) if job.options_json else {}, "sha256": job.sha256}
+
+
+def _elapsed(job: AnalysisJob, started: float | None) -> float | None:
+    if started is not None:
+        return round(time.perf_counter() - started, 1)
+    try:
+        return round((datetime.now(timezone.utc) - datetime.fromisoformat(job.started_at)).total_seconds(), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def fail_job(job_id: int, error: str, started: float | None = None) -> None:
+    with db.session() as s:
+        job = s.get(AnalysisJob, job_id)
+        elapsed = _elapsed(job, started)
+    _update(job_id, status="failed", stage="Failed", error=error[:4000], finished_at=utcnow(), duration_s=elapsed)
+
+
+async def read_report(info: dict[str, Any], data: bytes, on_stage: Callable[[str, str], None] | None = None,
+                      activities: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """The AI part of a report job: document -> extraction (and, on the AI reader, the activity matches)."""
+    doc, extraction, warnings = await extract_document(info["filename"], info["content_type"], data, info["mode"],
+                                                       info["instruction"], on_stage=on_stage)
+    if activities is not None:   # the reader has the embedding model; the server may not
+        matcher = ActivityMatcher([(a["id"], a["name"]) for a in activities])
+        for entry in extraction.get("entries", []):
+            entry["match"] = matcher.match(entry).to_dict()
+    return {"document": {"kind": doc.kind, "pages": len(doc.pages), "methods": doc.methods,
+                         "ocr_confidence": [p.ocr_confidence for p in doc.pages if p.ocr_confidence is not None],
+                         "warnings": warnings},
+            "extraction": extraction, "method": "+".join(doc.methods),
+            "sheet": find_day_sheet(doc) if info["purpose"] == "daily" else None}
+
+
+def finish_report(job_id: int, reading: dict[str, Any], started: float | None = None) -> None:
+    """Everything after the AI: day sheet filing, matching, pending reports, the plan check."""
+    with db.session() as s:
+        job = s.get(AnalysisJob, job_id)
+    extraction, method = reading["extraction"], reading["method"]
+    document = dict(reading["document"])
+    warnings = list(document.get("warnings") or [])
+    sheet = reading.get("sheet") if job.purpose == "daily" else None
+    if sheet:   # a photo of a filled day sheet: its printed code says which day and engineer it is for
+        options = {**(json.loads(job.options_json) if job.options_json else {}), "day_sheet": True,
+                   "sheet_engineer": sheet["engineer"], "sheet_plan": sheet["plan_id"]}
+        fields: dict[str, Any] = {"options_json": json.dumps(options)}
+        home = _sheet_project(sheet["plan_id"], job)
+        if home:   # the engineer had another project open: file the sheet where its plan lives
+            fields["project_id"] = home["id"]
+            warnings.append(f"This day sheet belongs to project {home['code']} ({home['name']}), so it was "
+                            "filed and checked there.")
+        if sheet["date"] and sheet["date"] != job.work_date and sheet["date"] <= planning.today().isoformat():
+            warnings.append(f"This is the day sheet for {sheet['date']}, so it was checked against that day "
+                            f"(not {job.work_date}).")
+            fields["work_date"] = sheet["date"]
+        _update(job_id, **fields)
+        for key, value in fields.items():
+            setattr(job, key, value)
+    _update(job_id, stage="Matching activities to the schedule")
+    created, skipped = persist_reports(job, extraction, method)
+    document["warnings"] = warnings
+    result = {"document": document, "extraction": extraction, "created_reports": created, "skipped": skipped}
+    if job.purpose in ("daily", "status"):
+        _update(job_id, stage="Checking the report against the day's plan")
+        try:
+            result["verification"] = planning.verify_job(job_id, created)
+        except Exception:  # verification must never lose the extracted reports
+            log.exception("verification of job %s failed", job_id)
+            result["verification"] = {"message": "The report was read, but the plan check failed. Review it manually."}
+    _update(job_id, status="done", stage="Finished", method=method, model=(extraction.get("meta") or {}).get("model"),
+            result_json=json.dumps(result, default=str), finished_at=utcnow(), duration_s=_elapsed(job, started))
+
+
+READ_ERRORS = (qwen_service.QwenUnavailable, qwen_service.QwenTimeout, qwen_service.QwenBadOutput, UnsupportedDocument)
+
+
 async def run_job(job_id: int) -> None:
+    """One computer: read and finish a report job here."""
     async with _job_lock():
         started = time.perf_counter()
         _update(job_id, status="running", stage="Reading the document", started_at=utcnow())
         with db.session() as s:
             job = s.get(AnalysisJob, job_id)
         try:
-            data = Path(job.stored_path).read_bytes()
-            doc, extraction, warnings = await extract_document(
-                job.filename, job.content_type, data, job.mode, job.instruction or "",
-                on_stage=lambda stage, method: _update(job_id, stage=stage, method=method))
-            method = "+".join(doc.methods)
-            sheet = find_day_sheet(doc) if job.purpose == "daily" else None
-            if sheet:   # a photo of a filled day sheet: its printed code says which day and engineer it is for
-                options = {**(json.loads(job.options_json) if job.options_json else {}), "day_sheet": True,
-                           "sheet_engineer": sheet["engineer"], "sheet_plan": sheet["plan_id"]}
-                fields: dict[str, Any] = {"options_json": json.dumps(options)}
-                if sheet["date"] and sheet["date"] != job.work_date and sheet["date"] <= planning.today().isoformat():
-                    warnings.append(f"This is the day sheet for {sheet['date']}, so it was checked against that day "
-                                    f"(not {job.work_date}).")
-                    fields["work_date"] = sheet["date"]
-                _update(job_id, **fields)
-                for key, value in fields.items():
-                    setattr(job, key, value)
-            _update(job_id, stage="Matching activities to the schedule")
-            created, skipped = await asyncio.to_thread(persist_reports, job, extraction, method)
-            result = {
-                "document": {"kind": doc.kind, "pages": len(doc.pages), "methods": doc.methods,
-                             "ocr_confidence": [p.ocr_confidence for p in doc.pages if p.ocr_confidence is not None],
-                             "warnings": warnings},
-                "extraction": extraction, "created_reports": created, "skipped": skipped,
-            }
-            if job.purpose in ("daily", "status"):
-                _update(job_id, stage="Checking the report against the day's plan")
-                try:
-                    result["verification"] = await asyncio.to_thread(planning.verify_job, job_id, created)
-                except Exception:  # verification must never lose the extracted reports
-                    log.exception("verification of job %s failed", job_id)
-                    result["verification"] = {"message": "The report was read, but the plan check failed. Review it manually."}
-            _update(job_id, status="done", stage="Finished", method=method, model=extraction["meta"]["model"],
-                    result_json=json.dumps(result, default=str), finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
-        except (qwen_service.QwenUnavailable, qwen_service.QwenTimeout, qwen_service.QwenBadOutput, UnsupportedDocument) as exc:
+            reading = await read_report(job_info(job), storage.read(job.stored_path),
+                                        on_stage=lambda stage, method: _update(job_id, stage=stage, method=method))
+            await asyncio.to_thread(finish_report, job_id, reading, started)
+        except READ_ERRORS as exc:
             log.warning("job %s failed: %s", job_id, exc)
-            _update(job_id, status="failed", stage="Failed", error=str(exc), finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
+            fail_job(job_id, str(exc), started)
         except Exception as exc:  # pragma: no cover - safety net
             log.exception("job %s crashed", job_id)
-            _update(job_id, status="failed", stage="Failed", error=f"Unexpected error: {exc}", finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
+            fail_job(job_id, f"Unexpected error: {exc}", started)
+        announce(job_id)
 
 
 # ---------------------------------------------------------------------------
@@ -360,12 +476,19 @@ CATEGORY_HINTS = {"drainage": "drainage lines", "road": "road", "parking": "park
                   "earthworks": "earthworks excavation", "landscape": "landscaping", "utility": "utility services"}
 
 
-def suggest_activities(totals: list[dict[str, Any]]) -> None:
-    """Attach the closest existing schedule activity to every take-off total (for 'Apply quantity')."""
+def project_activities(project_id: int | None) -> list[dict[str, Any]]:
     with db.session() as s:
-        activities = list(s.scalars(select(Activity).order_by(Activity.id)))
-    matcher = ActivityMatcher([(a.id, a.name) for a in activities])
-    by_id = {a.id: a for a in activities}
+        return [{"id": a.id, "name": a.name, "total_quantity": a.total_quantity, "unit": a.unit}
+                for a in s.scalars(select(Activity).where(Activity.project_id == project_id).order_by(Activity.id))]
+
+
+def suggest_activities(totals: list[dict[str, Any]], project_id: int | None = None,
+                       activities: list[dict[str, Any]] | None = None) -> None:
+    """Attach the closest activity of the project's schedule to every take-off total (for 'Apply quantity')."""
+    if activities is None:
+        activities = project_activities(project_id)
+    matcher = ActivityMatcher([(a["id"], a["name"]) for a in activities])
+    by_id = {a["id"]: SimpleNamespace(**a) for a in activities}
     for total in totals:
         hint = CATEGORY_HINTS.get(total["category"], "")
         query = total["name"] if not hint or hint.split()[0] in total["name"].lower() else f"{total['name']} {hint}"
@@ -382,7 +505,8 @@ def suggest_activities(totals: list[dict[str, Any]]) -> None:
 
 
 async def analyse_plan(filename: str, content_type: str | None, data: bytes, mode: str = "vision", instruction: str = "",
-                       on_stage: Callable[[str, str], None] | None = None) -> dict[str, Any]:
+                       on_stage: Callable[[str, str], None] | None = None, project_id: int | None = None,
+                       activities: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     stage = on_stage or (lambda _stage, _method: None)
     method = "ocr+text" if mode == "text" else "vision+ocr"
     stage("Reading the drawing (OCR at full resolution)", method)
@@ -406,7 +530,7 @@ async def analyse_plan(filename: str, content_type: str | None, data: bytes, mod
     stage("Calculating the quantity take-off", method)
     elements = [e for r in readings for e in r["elements"]]
     takeoff = quantities.build_takeoff(elements)
-    await asyncio.to_thread(suggest_activities, takeoff["totals"])
+    await asyncio.to_thread(suggest_activities, takeoff["totals"], project_id, activities)
     first = readings[0] if readings else {}
     return {
         "plan": {"drawing_title": first.get("drawing_title"), "scale": first.get("scale"),
@@ -421,6 +545,19 @@ async def analyse_plan(filename: str, content_type: str | None, data: bytes, mod
     }
 
 
+async def read_plan(info: dict[str, Any], data: bytes, on_stage: Callable[[str, str], None] | None = None,
+                    activities: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return await analyse_plan(info["filename"], info["content_type"], data, info["mode"], info["instruction"], on_stage=on_stage,
+                              project_id=info["project_id"], activities=activities)
+
+
+def finish_plan(job_id: int, result: dict[str, Any], started: float | None = None) -> None:
+    with db.session() as s:
+        job = s.get(AnalysisJob, job_id)
+    _update(job_id, status="done", stage="Finished", model=result.get("model"), result_json=json.dumps(result, default=str),
+            finished_at=utcnow(), duration_s=_elapsed(job, started))
+
+
 async def run_plan_job(job_id: int) -> None:
     async with _job_lock():
         started = time.perf_counter()
@@ -428,18 +565,16 @@ async def run_plan_job(job_id: int) -> None:
         with db.session() as s:
             job = s.get(AnalysisJob, job_id)
         try:
-            result = await analyse_plan(job.filename, job.content_type, Path(job.stored_path).read_bytes(), job.mode,
-                                        job.instruction or "", on_stage=lambda stage, method: _update(job_id, stage=stage, method=method))
-            _update(job_id, status="done", stage="Finished", model=result["model"], result_json=json.dumps(result, default=str),
-                    finished_at=utcnow(), duration_s=round(time.perf_counter() - started, 1))
-        except (qwen_service.QwenUnavailable, qwen_service.QwenTimeout, qwen_service.QwenBadOutput, UnsupportedDocument) as exc:
+            result = await read_plan(job_info(job), storage.read(job.stored_path),
+                                     on_stage=lambda stage, method: _update(job_id, stage=stage, method=method))
+            finish_plan(job_id, result, started)
+        except READ_ERRORS as exc:
             log.warning("plan job %s failed: %s", job_id, exc)
-            _update(job_id, status="failed", stage="Failed", error=str(exc), finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
+            fail_job(job_id, str(exc), started)
         except Exception as exc:  # pragma: no cover - safety net
             log.exception("plan job %s crashed", job_id)
-            _update(job_id, status="failed", stage="Failed", error=f"Unexpected error: {exc}", finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
+            fail_job(job_id, f"Unexpected error: {exc}", started)
+        announce(job_id)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +673,40 @@ async def extract_dpr_document(filename: str, content_type: str | None, data: by
     return doc, extraction, warnings
 
 
+async def read_dpr(info: dict[str, Any], data: bytes, on_stage: Callable[[str, str], None] | None = None) -> dict[str, Any]:
+    doc, extraction, warnings = await extract_dpr_document(info["filename"], info["content_type"], data, info["mode"],
+                                                           info["instruction"], on_stage=on_stage,
+                                                           force=bool(info["options"].get("force_read")))
+    return {"document": {"kind": doc.kind, "pages": len(doc.pages), "methods": doc.methods, "warnings": warnings},
+            "extraction": extraction, "method": "+".join(doc.methods)}
+
+
+def finish_dpr(job_id: int, reading: dict[str, Any], started: float | None = None) -> None:
+    """The DPR's work items -> a draft day-wise plan with its risk analysis (raises PlanError when there are none)."""
+    with db.session() as s:
+        job = s.get(AnalysisJob, job_id)
+    options = json.loads(job.options_json) if job.options_json else {}
+    extraction, document = reading["extraction"], reading["document"]
+    warnings = list(document.get("warnings") or [])
+    if not extraction.get("items"):
+        read = " ".join(w for w in warnings if "were read (pages" in w or "were not read" in w)
+        summary = (extraction.get("answer") or "").strip()
+        raise planning.PlanError(
+            "No work items with quantities, durations or daily outputs were found, so no plan was made. "
+            + (f"{read} " if read else "") + (f"The model's summary of the document: \"{summary[:400]}\" " if summary else "")
+            + "Upload the DPR's scope of work, bill of quantities or work programme (or paste those pages).")
+    _update(job_id, stage="Building the day-wise plan and risk analysis")
+    plan = planning.create_from_dpr(job, extraction, options)
+    result = {
+        "document": document, "extraction": extraction,
+        "scope_points": planning.scope_points({"scope_points": extraction.get("scope_points"), "summary": extraction.get("answer")}),
+        "plan": {"id": plan["id"], "title": plan["title"], "start_date": plan["start_date"], "finish_date": plan["finish_date"],
+                 "items": len(plan["items"]), "checks": plan["risk"]["checks"], "summary": plan["risk"]["summary"]},
+    }
+    _update(job_id, status="done", stage="Finished", method=reading.get("method"), model=(extraction.get("meta") or {}).get("model"),
+            result_json=json.dumps(result, default=str), finished_at=utcnow(), duration_s=_elapsed(job, started))
+
+
 async def run_dpr_job(job_id: int) -> None:
     async with _job_lock():
         started = time.perf_counter()
@@ -545,35 +714,36 @@ async def run_dpr_job(job_id: int) -> None:
         with db.session() as s:
             job = s.get(AnalysisJob, job_id)
         try:
-            options = json.loads(job.options_json) if job.options_json else {}
-            doc, extraction, warnings = await extract_dpr_document(
-                job.filename, job.content_type, Path(job.stored_path).read_bytes(), job.mode, job.instruction or "",
-                on_stage=lambda stage, method: _update(job_id, stage=stage, method=method), force=bool(options.get("force_read")))
-            if not extraction["items"]:
-                read = " ".join(w for w in warnings if "were read (pages" in w or "were not read" in w)
-                summary = (extraction.get("answer") or "").strip()
-                raise planning.PlanError(
-                    "No work items with quantities, durations or daily outputs were found, so no plan was made. "
-                    + (f"{read} " if read else "") + (f"The model's summary of the document: \"{summary[:400]}\" " if summary else "")
-                    + "Upload the DPR's scope of work, bill of quantities or work programme (or paste those pages).")
-            _update(job_id, stage="Building the day-wise plan and risk analysis")
-            plan = await asyncio.to_thread(planning.create_from_dpr, job, extraction, options)
-            result = {
-                "document": {"kind": doc.kind, "pages": len(doc.pages), "methods": doc.methods, "warnings": warnings},
-                "extraction": extraction,
-                "plan": {"id": plan["id"], "title": plan["title"], "start_date": plan["start_date"],
-                         "finish_date": plan["finish_date"], "items": len(plan["items"]),
-                         "checks": plan["risk"]["checks"], "summary": plan["risk"]["summary"]},
-            }
-            _update(job_id, status="done", stage="Finished", method="+".join(doc.methods), model=extraction["meta"]["model"],
-                    result_json=json.dumps(result, default=str), finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
-        except (qwen_service.QwenUnavailable, qwen_service.QwenTimeout, qwen_service.QwenBadOutput, UnsupportedDocument,
-                planning.PlanError) as exc:
+            reading = await read_dpr(job_info(job), storage.read(job.stored_path),
+                                     on_stage=lambda stage, method: _update(job_id, stage=stage, method=method))
+            await asyncio.to_thread(finish_dpr, job_id, reading, started)
+        except READ_ERRORS + (planning.PlanError,) as exc:
             log.warning("DPR job %s failed: %s", job_id, exc)
-            _update(job_id, status="failed", stage="Failed", error=str(exc), finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
+            fail_job(job_id, str(exc), started)
         except Exception as exc:  # pragma: no cover - safety net
             log.exception("DPR job %s crashed", job_id)
-            _update(job_id, status="failed", stage="Failed", error=f"Unexpected error: {exc}", finished_at=utcnow(),
-                    duration_s=round(time.perf_counter() - started, 1))
+            fail_job(job_id, f"Unexpected error: {exc}", started)
+        announce(job_id)
+
+
+def start(job: AnalysisJob, background) -> None:
+    """Run the job here (one computer) or leave it queued for the AI reader (hosted setup)."""
+    if settings.ai_worker == "remote":
+        return
+    runner = {"dpr": run_dpr_job, "plan": run_plan_job}.get(job.purpose or "report", run_job)
+    background.add_task(runner, job.id)
+
+
+FINISH = {"dpr": finish_dpr, "plan": finish_plan}
+
+
+def finish(job_id: int, purpose: str, reading: dict[str, Any]) -> None:
+    """Finish a job whose reading came from the AI reader; a PlanError fails the job with its message."""
+    try:
+        FINISH.get(purpose, finish_report)(job_id, reading)
+    except planning.PlanError as exc:
+        fail_job(job_id, str(exc))
+    except Exception as exc:
+        log.exception("finishing job %s failed", job_id)
+        fail_job(job_id, f"Unexpected error while finishing: {exc}")
+    announce(job_id)

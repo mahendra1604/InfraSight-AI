@@ -645,6 +645,7 @@ DPR_SCHEMA: dict[str, Any] = {
         "start_date": _NULLABLE_STRING,
         "completion_date": _NULLABLE_STRING,
         "answer": {"type": "string"},
+        "scope_points": {"type": "array", "items": {"type": "string"}},
         "items": {
             "type": "array",
             "items": {
@@ -667,7 +668,7 @@ DPR_SCHEMA: dict[str, Any] = {
         },
         "warnings": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["project_name", "start_date", "completion_date", "answer", "items", "warnings"],
+    "required": ["project_name", "start_date", "completion_date", "answer", "scope_points", "items", "warnings"],
 }
 
 DPR_PROMPT = """You are the planning component of InfraSight AI. You read a Detailed Project Report (DPR), scope of work,
@@ -676,7 +677,8 @@ bill of quantities or work programme for an infrastructure project and return ON
 Rules:
 - Create one item for every work item, BOQ line or activity that has to be built or executed on site
   (for example "Earthwork excavation", "PCC bed 1:4:8", "Drain D1 laying", "Block A superstructure").
-  Do not create items for costs, taxes, overheads, consultancy, approvals or general descriptions.
+  Do not create items for costs, taxes, overheads, consultancy, approvals or general descriptions, and not for surveys,
+  investigations, traffic counts, studies, design or report preparation (that is DPR work, not site work).
 - name: the item as written in the document.
 - category: site_preparation, earthworks, foundation, structure, drainage, utility, road, finishing, landscape or other.
 - quantity and unit: copy the quantity and unit exactly as printed (for example 450 and "m", 1200 and "cum").
@@ -691,7 +693,9 @@ Rules:
 - project_name: the project name as written, otherwise null.
 - needs_review: true when a value is unclear, partly legible or ambiguous.
 - Keep names short (the item's title, not its full specification) and list each item once.
-- answer: 1-3 sentences that summarise the scope of work, using only the document.
+- answer: 1-2 sentences that summarise the scope of work, using only the document.
+- scope_points: 3-8 short points (at most 15 words each) of what will be built: the main works, where, and the main
+  quantities or lengths. Only facts from the document; never write what the document does not contain.
 - warnings: anything a planner should know (missing quantities, contradictions, illegible parts).
 Return JSON only."""
 
@@ -794,9 +798,11 @@ def parse_dpr(content: str) -> dict[str, Any]:
             return None
 
     start, completion = safe_date("start_date", "start"), safe_date("completion_date", "completion")
+    points = raw.get("scope_points") if isinstance(raw.get("scope_points"), list) else []
     return {"project_name": str(raw["project_name"]).strip()[:200] if raw.get("project_name") else None,
             "start_date": start, "start_date_text": raw.get("start_date"), "completion_date": completion,
             "completion_date_text": raw.get("completion_date"), "answer": str(raw.get("answer") or ""),
+            "scope_points": [str(p).strip()[:200] for p in points if p and str(p).strip()][:10],
             "items": items, "warnings": warnings + notes}
 
 
@@ -822,13 +828,19 @@ async def extract_dpr_from_image(image: bytes, instruction: str = "") -> dict[st
 def merge_dpr(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Combine DPR chunk/page results. Exact repeats (same name and quantity) are kept once."""
     merged: dict[str, Any] = {"project_name": None, "start_date": None, "start_date_text": None, "completion_date": None,
-                              "completion_date_text": None, "answer": "", "items": [], "warnings": [], "meta": {}}
-    seen = set()
+                              "completion_date_text": None, "answer": "", "scope_points": [], "items": [], "warnings": [],
+                              "meta": {}}
+    seen, seen_points = set(), set()
     for result in results:
         for key in ("project_name", "start_date", "start_date_text", "completion_date", "completion_date_text"):
             merged[key] = merged[key] or result.get(key)
         if result.get("answer"):
             merged["answer"] = f"{merged['answer']} {result['answer']}".strip()
+        for point in result.get("scope_points", []):
+            key = re.sub(r"[^a-z0-9]+", " ", point.lower()).strip()[:60]
+            if key and key not in seen_points:
+                seen_points.add(key)
+                merged["scope_points"].append(point)
         for item in result.get("items", []):
             key = (item["name"].lower(), item.get("quantity"))
             if key in seen:

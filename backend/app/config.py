@@ -76,6 +76,13 @@ class Settings:
     def upload_dir(self) -> Path:
         return Path(os.getenv("UPLOAD_DIR", str(BACKEND / "uploads")))
 
+    # --- Notifications ----------------------------------------------------
+    @property
+    def reminder_hour(self) -> int | None:
+        """Hour of the day (local time) after which engineers without a day report get a reminder; "off" disables."""
+        value = os.getenv("REMINDER_HOUR", "18").strip().lower()
+        return None if value in ("", "off", "none", "false") else int(value)
+
     @property
     def ocr_enabled(self) -> bool:
         return _bool("OCR_ENABLED", True)
@@ -148,10 +155,48 @@ class Settings:
     def token_hours(self) -> int:
         return int(os.getenv("TOKEN_HOURS", "12"))
 
+    @property
+    def demo_mode(self) -> bool:
+        """Demo accounts are shown on the sign-in page and their passwords work. Switch off on a public server."""
+        return _bool("DEMO_MODE", True)
+
+    @property
+    def admin_password(self) -> str | None:
+        """On a server without demo mode: the admin's password replaces the demo one at start (only while it is unchanged)."""
+        return os.getenv("ADMIN_PASSWORD") or None
+
     # --- ML -----------------------------------------------------------------
     @property
     def model_dir(self) -> Path:
         return Path(os.getenv("MODEL_DIR", str(ROOT / "ml" / "models")))
+
+    # --- Hosted setup: the website in the cloud, the AI on a laptop ---------
+    @property
+    def ai_worker(self) -> str:
+        """local: AI jobs run inside this server (one computer). remote: they wait for the AI reader (app.worker)
+        on another computer, which takes them over HTTPS."""
+        value = os.getenv("AI_WORKER", "local").strip().lower()
+        return value if value in ("local", "remote") else "local"
+
+    @property
+    def worker_key(self) -> str | None:
+        return os.getenv("WORKER_KEY") or None
+
+    @property
+    def worker_stale_s(self) -> int:
+        """A job the AI reader took but stopped reporting on for this long goes back to the queue."""
+        return int(os.getenv("WORKER_STALE_S", "900"))
+
+    @property
+    def file_store(self) -> str:
+        """disk: uploads and photos under UPLOAD_DIR. db: inside the database (hosts whose disk is wiped on restart)."""
+        return "db" if os.getenv("FILE_STORE", "disk").strip().lower() == "db" else "disk"
+
+    @property
+    def static_dir(self) -> Path | None:
+        """The built frontend (frontend/dist), served by the API on a server; empty = not served."""
+        value = os.getenv("STATIC_DIR")
+        return Path(value) if value else None
 
 
 settings = Settings()

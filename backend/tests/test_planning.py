@@ -215,7 +215,7 @@ def test_full_day_plan_workflow(client, login, clock):
     approved = client.post(f"/api/workplans/{plan_id}/approve", json={}, headers=manager).json()
     assert approved["status"] == "approved" and approved["schedule_import"]["added"] == 5
     project = client.get("/api/project").json()
-    assert project["mode"] == "live" and project["name"] == "Ring Road Package 2" and project["as_of"] == "2026-11-23"
+    assert project["mode"] == "live" and project["code"] == "DEMO" and project["as_of"] == "2026-11-23"
 
     # 3. The engineer sees the day's tasks; future reports are refused
     clock["today"] = date(2026, 11, 24)
@@ -295,7 +295,8 @@ def test_replan_from_current_progress_without_a_dpr(client, login, clock):
 
 def test_users_are_managed_by_admins(client, login, clock):
     manager = login(client, "manager", "manager123")
-    new = {"username": "engineer2", "display_name": "Second Engineer", "role": "engineer", "password": "secret12"}
+    new = {"username": "engineer2", "display_name": "Second Engineer", "role": "engineer", "password": "secret12",
+           "project_ids": [client.get("/api/project").json()["id"]]}                # joins the demo project's team
     assert client.post("/api/users", json=new, headers=manager).status_code == 403
     assert client.post("/api/users", json=new).status_code == 201                   # admin
     assert client.post("/api/users", json=new).status_code == 409
@@ -482,3 +483,59 @@ def test_late_day_report_is_checked_against_its_own_day(client, login, clock):
     monday = submit_day(client, engineer, "Site clearing: 1000 sqm cleared today.", ("Site clearing", None, 1000, "sqm"),
                         work_date="2026-11-24")["verification"]
     assert [(t["verdict"], t["done"]) for t in monday["tasks"] if t["activity_id"] == "W01"] == [("met", 1000.0)]
+
+
+# ---------------------------------------------------------------------------
+# Report review (25 Nov 2026): scope as points; a real road DPR's surveys, km quantities and walls
+# ---------------------------------------------------------------------------
+REAL_SUMMARY = ("The document provides an executive summary of the Demwe-Brahmakund section of NH 13. It outlines the "
+                "road's length (27.075 km) and the need for widening. The document does not contain any work items, "
+                "quantities, durations, daily outputs, or sequences. The document outlines a range of consultancy "
+                "services for preparing a DPR. The document outlines several work items, including longitudinal drains "
+                "and W-Beam crash barriers. However, no quantities are explicitly stated. It outlines the road's length "
+                "(27.075 km) and the need for widening.")
+
+
+def test_scope_becomes_short_points_without_notes_about_the_document():
+    points = planning.scope_points({"summary": REAL_SUMMARY})
+    assert points == ["Road's length (27.075 km) and the need for widening.",
+                      "Several work items, including longitudinal drains and W-Beam crash barriers."]
+    model = planning.scope_points({"scope_points": ["Widen 27 km of NH 13 to two lanes", "Widen 27 km of NH-13 to two lanes",
+                                                    "18.5 km of longitudinal drains"], "summary": REAL_SUMMARY})
+    assert model == ["Widen 27 km of NH 13 to two lanes", "18.5 km of longitudinal drains"]
+
+
+def test_real_road_dpr_items_surveys_days_and_kilometres():
+    def item(name, quantity, unit, category="other"):
+        return {"name": name, "category": category, "quantity": quantity, "unit": unit, "duration_value": None,
+                "duration_unit": None, "daily_rate": None, "start_after": [], "evidence": "", "needs_review": False}
+    reading = {"items": [item("Classified Traffic Volume Count", 1, "locations"), item("Traffic Volume Count (7 days)", 7, "days"),
+                         item("Longitudinal Drains", 18.464, "Km", "drainage"), item("W-Beam Crash Barrier", 14.28, "Km", "road"),
+                         item("1.5 M Breast Wall", 10790, "m", "structure"), item("Gabion Wall", 1600, "m", "structure"),
+                         item("Way side amenity", None, None), item("Site establishment", 3, "days")]}
+    items, notes = planning.items_from_dpr(reading, Calendar(5))
+    names = {i["name"]: i for i in items}
+    assert "Classified Traffic Volume Count" not in names and "Traffic Volume Count (7 days)" not in names
+    assert any(n.startswith("Left out 2 item(s) that are surveys or studies") for n in notes)
+    drains = names["Longitudinal Drains"]
+    assert drains["flags"] == ["duration_estimated"] and (drains["norm"], drains["norm_unit"]) == (30, "m")
+    assert drains["duration_days"] == 616 and drains["unit"] == "km"                     # 18,464 m / 30 m a day
+    assert names["W-Beam Crash Barrier"]["duration_days"] == 286                        # 14,280 m / 50 m a day
+    assert names["1.5 M Breast Wall"]["norm"] == 12 and names["Gabion Wall"]["norm"] == 15
+    site = names["Site establishment"]                                                   # "3 days" is a duration
+    assert site["total_quantity"] is None and site["duration_days"] == 3 and site["flags"] == []
+
+
+def test_a_new_dpr_is_not_compared_with_the_previous_project(client, login, clock):
+    manager = login(client, "manager", "manager123")
+    first = draft_plan(client, manager)
+    client.post(f"/api/workplans/{first['id']}/approve", json={}, headers=manager)
+    other = dpr()
+    other["items"][0]["name"] = "Bridge piling"
+    second = draft_plan(client, manager, other, force="true")
+    assert "finish_change_days" not in second["risk"]["summary"]
+    assert not any(c["text"].startswith("The finish date moves") for c in second["risk"]["checks"])
+    assert second["title"] == "Plan from detailed-project-report"
+    from app import plan_pdf
+
+    assert '<ul class="scope">' in plan_pdf.plan_report_html(first["id"], "en")

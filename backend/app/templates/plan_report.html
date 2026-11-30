@@ -15,8 +15,13 @@
     <tr><th>{{ L('status') }}</th><td>{{ status_word }}</td>
         <th>{{ L('approved_by') }}</th><td>{% if plan.approved_by %}{{ names.get(plan.approved_by, plan.approved_by) }} · {{ plan.approved_at[:10] | short_date }}{% else %}—{% endif %}</td></tr>
     <tr><th>{{ L('plan') }}</th><td colspan="3">{{ plan.source }}{% if plan.meta.reason and plan.meta.reason != plan.source %} · {{ plan.meta.reason }}{% endif %}</td></tr>
+    {% if plan.meta.project_name and plan.meta.project_name != project %}
+    <tr><th>DPR</th><td colspan="3">{{ plan.meta.project_name }}</td></tr>{% endif %}
   </table>
-  {% if plan.meta.summary %}<p>{{ plan.meta.summary }}</p>{% endif %}
+  {% if plan.scope_points %}
+  <h2>Scope</h2>
+  <ul class="scope">{% for point in plan.scope_points %}<li>{{ point }}</li>{% endfor %}</ul>
+  {% endif %}
 
   <div class="stats">
     <div>{{ L('start') }}<strong>{{ summary.start | short_date }}</strong><span class="small">{{ summary.days_per_week }}-day week</span></div>
@@ -36,20 +41,21 @@
     {% for b in bars %}
     <tr><td style="width: 34%"><span class="id">{{ b.activity_id }}</span> {{ b.name }}</td>
         <td><div class="track"><div class="bar {{ 'critical' if b.critical else '' }}" style="left: {{ b.left }}%; width: {{ b.width }}%"></div></div>
-            <span class="small">{{ b.start | short_date }} – {{ b.finish | short_date }}</span></td></tr>
+            <span class="small">{{ date_range(b.start, b.finish) }} · {{ b.duration_days }} working days</span></td></tr>
     {% endfor %}
   </table>
   <p class="small">Orange = critical path. {{ method }}</p>
 
   <h2>{{ L('risk_by_activity') }}</h2>
-  <table>
+  <table class="risk">
+    <colgroup><col style="width: 25%"><col style="width: 19%"><col style="width: 12%"><col style="width: 9%"><col style="width: 35%"></colgroup>
     <thead><tr><th>{{ L('work_item') }}</th><th>{{ L('dates') }}</th><th class="num">{{ L('target') }}</th><th>{{ L('risk') }}</th><th>{{ L('why') }}</th></tr></thead>
     <tbody>{% for r in risk_rows %}
       <tr><td><span class="id">{{ r.activity_id }}</span> {{ r.name }}{% if r.critical %}<span class="flag crit">critical</span>{% endif %}</td>
-          <td>{{ r.start | short_date }} – {{ r.finish | short_date }}<br><span class="small">{{ r.duration_days }} working days · float {{ r.float_days }}</span></td>
+          <td>{{ date_range(r.start, r.finish) }}<br><span class="small">{{ r.duration_days }} working days · float {{ r.float_days }}</span></td>
           <td class="num">{{ r.rate | amount(r.unit) }}/day</td>
-          <td>{{ r.level }} · {{ '%.0f' | format(r.score) }}</td>
-          <td class="reasons">{{ r.reasons | join('; ') if r.reasons else '—' }}</td></tr>
+          <td>{{ r.level }}<br><span class="small">{{ '%.0f' | format(r.score) }}</span></td>
+          <td class="reasons">{% if r.reasons %}<ul>{% for reason in r.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% else %}—{% endif %}</td></tr>
     {% endfor %}</tbody>
   </table>
 

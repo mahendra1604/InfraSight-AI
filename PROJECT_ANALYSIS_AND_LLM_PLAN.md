@@ -175,6 +175,40 @@ Live check (real day sheet printed at 200 dpi, "17" and "2" written in the *Done
 
 Real handwriting on a crumpled sheet will be harder, so the review step stays essential.
 
+**Report review on a real DPR (NH-13 Demwe–Brahmakund, 167 pages, plan #4).** Fixes to the report:
+- The scope was one long paragraph made of the model's notes from 8 sections, including "the document does not contain…" five times. The model now returns 3–8 scope points. Older plans get their summary split into points, without remarks about the document itself, survey or study sentences, or repeats.
+- A plan from a new DPR was compared with the previously approved plan of another project ("−31 days"). That comparison is now shown only for re-plans.
+- The risk table's dates wrapped over 3–4 lines; dates are now compact and each reason is a bullet.
+
+Fixes to the reading itself (they apply when the DPR is read again):
+- surveys, traffic counts and studies are left out with a note;
+- "7 days" quantities are treated as durations;
+- quantities in km are converted to the per-metre norms (drains 18.5 km → 616 one-crew days, estimated and flagged);
+- walls (breast, retaining, gabion, RE) and slabs now have norms.
+
+**Several projects in one portal (v0.6, 30 Nov 2026).** Before this, every DPR's plan, activities and reports landed in one shared space. Approving the NH-13 plan replaced the demo schedule, and engineers saw everything. Now:
+- each DPR, plan, activity, report, job and audit entry belongs to a project, and every API call names its project;
+- the admin sees every project; managers, engineers and viewers see only the projects whose team they are on;
+- activity IDs carry the project code (`NH13-W01`), so two projects never share an activity;
+- a DPR can be read straight into a new project.
+
+The existing database was moved on start: 4 projects (demo, RRR2, CCR, NH13 with 16 activities renamed `NH13-W01…W16`), nothing left without a project. A backup of the database from before the move is in `backend/backups/`. Tests: 151 (4 new ones check that projects cannot see each other's plans, reports, activities, PDFs or schedule imports, and that the move of older data works).
+
+**Site office features (v0.7, 30 Nov 2026).** Built on the projects:
+- notifications with day-report reminders, and the daily reporting board;
+- the hindrance register, with days lost per party and an extension-of-time indicator, which feeds plan risk, re-plans and the delay model;
+- holidays and closures per project, which every plan skips;
+- weighted progress and the S-curve;
+- the weekly client PDF;
+- site photos with EXIF time and GPS;
+- an installable, offline-friendly engineer view.
+
+Tests: 159, of which 8 are new. They cover the full notification chain, reminders sent once a day after the reminder hour, hindrance day counts per party, plans skipping holidays, the S-curve and weights, photos with EXIF and isolation between projects, and the weekly report HTML and PDF.
+
+**Online for the team (v0.8, 30 Nov 2026).** The website and data can run on free cloud services: Render (512 MB) and Neon PostgreSQL (1 GB). The AI stays on the laptop as the **AI reader**, which takes queued uploads over HTTPS. The report's local-LLM design is unchanged: documents are read only on the team's own laptop.
+
+The AI jobs were split into *read* (AI) and *finish* (server), and both setups use the same functions. Tests: 166. Seven are new: the real reader program in a full DPR → plan → day report round trip, the reader's key, requeueing a stale job, failures, files in the database, demo passwords refused on a public server, printable pages, and the server flows with every AI library blocked.
+
 ### Phase checklist
 
 | Phase | Delivered | Where |

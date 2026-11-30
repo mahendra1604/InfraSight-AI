@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CalendarRange, CheckCheck, ClipboardList, FileSearch, RefreshCw, Upload } from 'lucide-react';
+import { AlertTriangle, CalendarRange, CheckCheck, ClipboardList, FileSearch, FolderPlus, RefreshCw, Upload } from 'lucide-react';
 import { fmtDate, post, postForm, request } from '../api';
 import { JobTracker } from './Analyse';
 
@@ -25,7 +25,7 @@ const KINDS = {
   },
 };
 
-export function ProjectDprPage({ ai, onChanged, openPlan, openReview }) {
+export function ProjectDprPage({ ai, project, onChanged, openPlan, openReview, onProjectCreated, initialJob }) {
   const [kind, setKind] = useState('project');
   const [file, setFile] = useState(null);
   const [text, setText] = useState('');
@@ -34,7 +34,10 @@ export function ProjectDprPage({ ai, onChanged, openPlan, openReview }) {
   const [reportDate, setReportDate] = useState(todayIso());
   const [mode, setMode] = useState('auto');
   const [question, setQuestion] = useState('');
-  const [activeJob, setActiveJob] = useState(null);
+  const [activeJob, setActiveJob] = useState(initialJob || null);
+  const [target, setTarget] = useState('current');   // 'current' or 'new' (a DPR for a project not in the portal yet)
+  const [newName, setNewName] = useState('');
+  const [newCode, setNewCode] = useState('');
   const [jobs, setJobs] = useState([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -50,6 +53,7 @@ export function ProjectDprPage({ ai, onChanged, openPlan, openReview }) {
     .then(([a, b]) => setJobs([...a, ...b].sort((x, y) => y.id - x.id).slice(0, 12))).catch(() => {});
   useEffect(() => { loadJobs(); }, []);
 
+  const newProject = kind === 'project' && target === 'new';
   async function submit(force = false) {
     setBusy(true); setError(''); setMessage(''); setNotDpr(false);
     try {
@@ -57,7 +61,13 @@ export function ProjectDprPage({ ai, onChanged, openPlan, openReview }) {
         kind, file: file || undefined, text: file ? undefined : text, mode, instruction: question || undefined,
         start_date: kind === 'project' && startDate ? startDate : undefined, days_per_week: kind === 'project' ? days : undefined,
         report_date: kind === 'progress' ? reportDate : undefined, force: force ? 'true' : undefined,
+        new_project: newProject ? newName.trim() : undefined, new_project_code: newProject && newCode.trim() ? newCode.trim() : undefined,
       });
+      if (job.project) {   // the DPR went into a new project: open it and keep following the job there
+        setTarget('current'); setNewName(''); setNewCode('');
+        onProjectCreated?.(job.project, job.id);
+        return;
+      }
       setActiveJob(job.id);
       if (job.duplicate) setMessage(job.message);
       loadJobs();
@@ -78,15 +88,31 @@ export function ProjectDprPage({ ai, onChanged, openPlan, openReview }) {
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
 
-  const ready = file || text.trim();
+  const ready = (file || text.trim()) && (!newProject || newName.trim().length >= 2);
   return <>
-    {!ai?.available && <div className="error" role="alert"><AlertTriangle size={16}/> Ollama is not running. Start the Ollama app; uploads will fail until it is available.</div>}
+    {!ai?.available && (ai?.mode === 'remote'
+      ? <div className="notice" role="status"><AlertTriangle size={16}/> The AI reader (laptop) is offline. You can still upload: the file is kept
+        and read as soon as the laptop is on{ai.queued ? ` (${ai.queued} upload(s) waiting)` : ''}.</div>
+      : <div className="error" role="alert"><AlertTriangle size={16}/> Ollama is not running. Start the Ollama app; uploads will fail until it is available.</div>)}
     <section className="panel">
       <div className="segmented kind-switch">{Object.entries(KINDS).map(([key, k]) => <button key={key} className={kind === key ? 'active' : ''}
         onClick={() => { setKind(key); setMessage(''); }}><k.icon size={13}/> {k.label}</button>)}</div>
       <span className="eyebrow">{info.eyebrow}</span>
       <h2>{info.title}</h2>
       <p className="muted">{info.text}</p>
+      <div className="dpr-target">
+        <span className="eyebrow">{kind === 'project' ? 'PLAN GOES INTO' : 'REPORT IS CHECKED IN'}</span>
+        {kind === 'project' && onProjectCreated ? <div className="segmented">
+          <button className={target === 'current' ? 'active' : ''} onClick={() => setTarget('current')}>{project ? `${project.code} · ${project.name}` : 'This project'}</button>
+          <button className={target === 'new' ? 'active' : ''} onClick={() => setTarget('new')}><FolderPlus size={13}/> A new project</button>
+        </div> : <strong>{project ? `${project.code} · ${project.name}` : 'This project'}</strong>}
+        {newProject && <div className="form-row">
+          <label className="field">New project name<input value={newName} maxLength={200} required placeholder="e.g. Demwe – Brahmakund section of NH-13"
+            onChange={(e) => setNewName(e.target.value)}/></label>
+          <label className="field">Code (optional)<input value={newCode} maxLength={8} placeholder="auto, e.g. NH13" onChange={(e) => setNewCode(e.target.value.toUpperCase())}/>
+            <small className="muted">Activity IDs become CODE-W01, CODE-W02 …</small></label>
+        </div>}
+      </div>
       <div className="upload-form">
         <label className="dropzone">
           <FileSearch size={22}/>
@@ -111,7 +137,7 @@ export function ProjectDprPage({ ai, onChanged, openPlan, openReview }) {
           <textarea rows="2" value={question} maxLength={2000} onChange={(e) => setQuestion(e.target.value)}
             placeholder="Example: Only plan the civil works; ignore electrical items."/></details>
         <div className="actions">
-          <button className="primary" disabled={!ready || busy} onClick={() => submit(false)}><Upload size={16}/> {busy ? 'Uploading…' : kind === 'project' ? 'Read DPR and build plan' : 'Read and check report'}</button>
+          <button className="primary" disabled={!ready || busy} onClick={() => submit(false)}><Upload size={16}/> {busy ? 'Uploading…' : newProject ? 'Create project and read DPR' : kind === 'project' ? 'Read DPR and build plan' : 'Read and check report'}</button>
           {message.includes('already') && <button onClick={() => submit(true)} disabled={busy}><RefreshCw size={14}/> Read it again anyway</button>}
         </div>
         {message && <p className="notice">{message}</p>}

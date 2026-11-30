@@ -29,3 +29,6 @@ ml/data/
 # Kept local on purpose (the repository is public)
 /InfraSight AI.docx
 data/samples/real/
+
+# Local database backups
+backend/backups/

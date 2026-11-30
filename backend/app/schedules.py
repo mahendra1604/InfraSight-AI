@@ -104,14 +104,33 @@ def _number(value: Any, column: str, activity_id: str) -> float:
     return number
 
 
-def existing_links() -> dict[str, list[str]]:
-    """Current activities and their predecessors (used to validate a merge import)."""
+def existing_links(project_id: int) -> dict[str, list[str]]:
+    """The project's current activities and their predecessors (used to validate a merge import)."""
     with db.session() as s:
-        return {a.id: a.predecessors for a in s.scalars(select(Activity))}
+        return {a.id: a.predecessors for a in s.scalars(select(Activity).where(Activity.project_id == project_id))}
 
 
-def validate_rows(rows: list[dict[str, Any]], existing: dict[str, list[str]] | None = None) -> list[dict[str, Any]]:
-    """existing: when merging, the current activities and links; predecessors may then refer to them."""
+def apply_prefix(rows: list[dict[str, Any]], prefix: str) -> None:
+    """A schedule file uses its own IDs (A101); inside a project they carry the project code (NH13-A101)."""
+    if not prefix:
+        return
+    add = lambda value: value if value.startswith(prefix) else f"{prefix}{value}"   # noqa: E731
+    for row in rows:
+        row["id"] = add(row["id"])
+        row["predecessors"] = [add(p) for p in row["predecessors"]]
+
+
+def foreign_ids(rows: list[dict[str, Any]], project_id: int) -> list[str]:
+    """IDs in the file that already belong to another project."""
+    with db.session() as s:
+        return list(s.scalars(select(Activity.id).where(Activity.id.in_([r["id"] for r in rows]),
+                                                        Activity.project_id != project_id)))
+
+
+def validate_rows(rows: list[dict[str, Any]], existing: dict[str, list[str]] | None = None,
+                  prefix: str = "") -> list[dict[str, Any]]:
+    """existing: when merging, the current activities and links; predecessors may then refer to them.
+    prefix: the project's ID prefix, added to every ID and link before the links are checked."""
     if not rows:
         raise ValueError("Schedule is empty")
     cleaned = []
@@ -155,6 +174,7 @@ def validate_rows(rows: list[dict[str, Any]], existing: dict[str, list[str]] | N
                         "planned_start": start, "planned_finish": finish, "duration_days": duration,
                         "wbs": str(row.get("wbs")).strip() if row.get("wbs") not in (None, "") else None,
                         "total_quantity": total_quantity, "unit": unit if total_quantity is not None else None})
+    apply_prefix(cleaned, prefix)
     ids = [r["id"] for r in cleaned]
     if len(set(ids)) != len(ids):
         raise ValueError("Activity IDs must be nonempty and unique")
@@ -177,12 +197,16 @@ def validate_rows(rows: list[dict[str, Any]], existing: dict[str, list[str]] | N
     return cleaned
 
 
-def import_schedule(cleaned: list[dict[str, Any]], filename: str, user: str | None, keep_missing: bool = False) -> dict[str, Any]:
-    """keep_missing=True merges: activities that are not in the file stay untouched."""
+def import_schedule(cleaned: list[dict[str, Any]], filename: str, user: str | None, keep_missing: bool = False,
+                    *, project_id: int) -> dict[str, Any]:
+    """Replaces (or with keep_missing=True merges into) one project's schedule; other projects are never touched."""
+    clash = foreign_ids(cleaned, project_id)
+    if clash:
+        raise ValueError(f"{', '.join(clash[:5])} already belong to another project")
     added = updated = removed = 0
     kept = []
     with db.session() as s:
-        existing = {a.id: a for a in s.scalars(select(Activity))}
+        existing = {a.id: a for a in s.scalars(select(Activity).where(Activity.project_id == project_id))}
         for row in cleaned:
             activity = existing.get(row["id"])
             fields = dict(name=row["name"], planned=row["planned"], predecessor=";".join(row["predecessors"]),
@@ -196,11 +220,11 @@ def import_schedule(cleaned: list[dict[str, Any]], filename: str, user: str | No
                 activity.actual = max(activity.actual, row["actual"])
                 updated += 1
             else:
-                s.add(Activity(id=row["id"], actual=row["actual"], **fields))
+                s.add(Activity(id=row["id"], project_id=project_id, actual=row["actual"], **fields))
                 added += 1
         new_ids = {r["id"] for r in cleaned}
-        referenced = set(s.scalars(select(Report.activity_id).distinct()))
-        s.execute(delete(Prediction))
+        referenced = set(s.scalars(select(Report.activity_id).where(Report.project_id == project_id).distinct()))
+        s.execute(delete(Prediction).where(Prediction.project_id == project_id))
         for activity_id, activity in existing.items():
             if activity_id in new_ids or keep_missing:
                 continue
@@ -209,7 +233,7 @@ def import_schedule(cleaned: list[dict[str, Any]], filename: str, user: str | No
             else:
                 s.delete(activity)
                 removed += 1
-        version = BaselineVersion(filename=filename or "schedule", activities=len(cleaned), added=added, updated=updated,
+        version = BaselineVersion(project_id=project_id, filename=filename or "schedule", activities=len(cleaned), added=added, updated=updated,
                                   removed=removed, imported_by=user, imported_at=utcnow())
         s.add(version)
         s.commit()

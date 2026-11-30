@@ -36,7 +36,14 @@ class CurrentUser:
 LOCAL_ADMIN = CurrentUser("local", "Local demo user", "admin")
 
 
+class DemoPasswordRefused(Exception):
+    """The account still has its public demo password, which a public server does not accept."""
+
+
 def authenticate(username: str, password: str) -> CurrentUser | None:
+    if not settings.demo_mode and db.is_demo_password(username, password):
+        raise DemoPasswordRefused("This account still has its demo password, which this server does not accept. "
+                                  "Ask the admin to set a new password on the Users page.")
     with db.session() as s:
         user = s.scalar(select(User).where(User.username == username))
         if user and verify_password(password, user.password_hash):

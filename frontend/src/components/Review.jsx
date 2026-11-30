@@ -4,6 +4,8 @@ import { AlertTriangle, Bot, Check, CheckCheck, ChevronRight, X } from 'lucide-r
 import { can, post, request } from '../api';
 import { useUi } from '../ui';
 import { MatchPill, qty, VerdictPill } from './Analyse';
+import { HindranceForm } from './Hindrances';
+import { PhotoStrip } from './Photos';
 
 function PlanCheck({ plan }) {
   if (!plan) return null;
@@ -17,6 +19,8 @@ function ReportCard({ report, activities, user, busy, run, onReplan }) {
   const [activityId, setActivityId] = useState(report.activity_id);
   const [progress, setProgress] = useState(report.progress);
   const [note, setNote] = useState('');
+  const [logging, setLogging] = useState(false);
+  const [logged, setLogged] = useState(false);
   const activity = activities.find((a) => a.id === report.activity_id);
   const pending = report.status === 'pending';
   const ai = Boolean(report.job_id);
@@ -44,7 +48,12 @@ function ReportCard({ report, activities, user, busy, run, onReplan }) {
     {ai && report.extracted_activity && <p className="muted">Report says “{report.extracted_activity}” → matched to <strong>{report.activity_id} · {activity?.name}</strong>{report.match_method ? ` (${report.match_method})` : ''}</p>}
     {!ai && <p><strong>{report.activity_id}</strong> · {activity?.name}</p>}
     <PlanCheck plan={report.plan}/>
-    {report.issue && <p className="issue"><AlertTriangle size={13}/> {report.issue}</p>}
+    {report.issue && <p className="issue"><AlertTriangle size={13}/> {report.issue}
+      {can(user, 'engineer') && !logged && !logging && <button className="linklike" onClick={() => setLogging(true)}>Log as hindrance</button>}
+      {logged && <span className="muted"> · in the hindrance register</span>}</p>}
+    {logging && <HindranceForm compact activities={activities} onSaved={() => { setLogging(false); setLogged(true); }}
+      prefill={{ description: report.issue, activity_id: report.activity_id, start_date: report.reporting_date, report_id: report.id }}/>}
+    <PhotoStrip activityId={report.activity_id} date={report.reporting_date}/>
     <p className="muted">Cumulative progress: <strong>{report.progress}%</strong>
       {report.quantity_done != null && <> = <strong>{Number(report.quantity_done).toLocaleString()} {report.quantity_unit}</strong>{activity?.total_quantity ? ` of ${Number(activity.total_quantity).toLocaleString()} ${activity.unit}` : ''}</>}
       {' '}(currently {activity?.actual ?? '—'}% approved) · {report.source}{report.model ? ` · ${report.model}` : ''}</p>

@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { CalendarCheck, ChevronLeft, ChevronRight, FileDown, FileSearch, ListChecks, Send } from 'lucide-react';
-import { download, fmtDate, postForm, request } from '../api';
+import { AlertOctagon, ArrowRightLeft, CalendarCheck, CalendarOff, Camera, ChevronLeft, ChevronRight, CloudOff, FileDown, FileSearch,
+  ListChecks, Send } from 'lucide-react';
+import { download, fmtDate, request } from '../api';
+import { saveDay, savedDay, sendOrQueue } from '../offline';
+import { HindranceForm } from './Hindrances';
+import { PhotoStrip, PhotoUpload } from './Photos';
 import { staggerChild, staggerParent } from '../motion';
 import { JobTracker, num, qty, StatePill, VerdictPill } from './Analyse';
 import { addDays, PdfLangSelect, usePdfLang } from './DayPlans';
@@ -20,16 +24,25 @@ function TaskCard({ task }) {
   </motion.div>;
 }
 
-export function MyDayPage({ user, onChanged }) {
-  const [date, setDate] = useState(todayIso());
+export function MyDayPage({ user, onChanged, switchProject, initialDate, activities = [] }) {
+  const [date, setDate] = useState(initialDate || todayIso());
   const [day, setDay] = useState(null);
+  const [offlineCopy, setOfflineCopy] = useState(null);
+  const [queued, setQueued] = useState('');
+  const [photoKey, setPhotoKey] = useState(0);
+  const [hindrance, setHindrance] = useState(false);
   const [error, setError] = useState('');
   const [text, setText] = useState('');
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [activeJob, setActiveJob] = useState(null);
   const [refresh, setRefresh] = useState(0);
-  useEffect(() => { request(`/day?date=${date}`).then((d) => { setDay(d); setError(''); }).catch((e) => setError(e.message)); }, [date, refresh]);
+  useEffect(() => {
+    request(`/day?date=${date}`).then((d) => { setDay(d); setError(''); setOfflineCopy(null); saveDay(date, d); }).catch((e) => {
+      const copy = e.offline ? savedDay(date) : null;   // no signal on site: show the copy saved last time
+      if (copy) { setDay(copy.day); setOfflineCopy(copy.at); setError(''); } else setError(e.message);
+    });
+  }, [date, refresh]);
   const future = date > todayIso();
   const [lang, setLang] = usePdfLang();
   const pdf = (path, name) => download(path, name).catch((e) => setError(e.message));
@@ -41,8 +54,10 @@ export function MyDayPage({ user, onChanged }) {
   async function submit() {
     setBusy(true); setError('');
     try {
-      const job = await postForm('/daily-reports', { text: file ? undefined : text, file: file || undefined, work_date: date });
-      setActiveJob(job.id);
+      const job = await sendOrQueue('/daily-reports', { text: file ? undefined : text, file: file || undefined, work_date: date },
+        `Day report for ${date}`);
+      if (job.queued) setQueued(`No connection: your day report for ${fmtDate(date)} is kept on this device and sent automatically when the signal is back.`);
+      else setActiveJob(job.id);
       setText(''); setFile(null);
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
@@ -68,6 +83,15 @@ export function MyDayPage({ user, onChanged }) {
       </div>
     </section>
     {error && <div className="error" role="alert">{error}</div>}
+    {offlineCopy && <div className="outbox" role="status"><CloudOff size={16}/><span>Offline: showing the copy saved {new Date(offlineCopy).toLocaleString()}.
+      A day report you send now waits on this device until the connection is back.</span></div>}
+    {queued && <p className="notice">{queued}</p>}
+    {day?.closed && <div className="replan-note"><p><CalendarOff size={15}/> {fmtDate(date)} is a non-working day on this project: <strong>{day.closed}</strong>.</p></div>}
+    {day?.other_projects?.length > 0 && <div className="other-projects" role="status">
+      <ArrowRightLeft size={16}/>
+      <span>You also have work on {date === todayIso() ? 'this day' : fmtDate(date)} in {day.other_projects.map((p) => `${p.code} (${p.tasks} task${p.tasks === 1 ? '' : 's'})`).join(', ')}.</span>
+      {switchProject && day.other_projects.map((p) => <button key={p.project_id} onClick={() => switchProject(p.project_id)}>Switch to {p.code}</button>)}
+    </div>}
     <div className="myday-grid">
       <section className="panel">
         <span className="eyebrow"><ListChecks size={11}/> YOUR TASKS</span>
@@ -97,6 +121,24 @@ export function MyDayPage({ user, onChanged }) {
           </label>
           <div className="actions"><button className="primary" disabled={busy || (!file && !text.trim())} onClick={submit}><Send size={15}/> {busy ? 'Sending…' : 'Submit day report'}</button></div>
         </div>}
+      </section>
+    </div>
+    <div className="myday-grid">
+      <section className="panel">
+        <span className="eyebrow"><Camera size={11}/> SITE PHOTOS</span>
+        <h2>Photos for {fmtDate(date)}</h2>
+        {future ? <p className="muted">Photos can be added once the day has started.</p>
+          : <PhotoUpload date={date} tasks={tasks} activities={activities} onAdded={() => setPhotoKey((k) => k + 1)}/>}
+        <PhotoStrip date={date} refreshKey={photoKey} empty="No photos for this day yet."/>
+      </section>
+      <section className="panel">
+        <span className="eyebrow"><AlertOctagon size={11}/> HINDRANCE</span>
+        <h2>Something stopping the work?</h2>
+        <p className="muted">Land not handed over, a utility in the way, drawings pending, no material… Put it in the hindrance register the day it
+          starts: it protects the project's time and your manager is told at once.</p>
+        {hindrance ? <HindranceForm activities={activities.length ? activities : tasks.map((t) => ({ id: t.activity_id, name: t.activity_name }))}
+          prefill={{ start_date: future ? todayIso() : date }} onSaved={() => { setHindrance(false); setQueued('Hindrance added to the register; your manager was told.'); }}/>
+          : <button onClick={() => setHindrance(true)}><AlertOctagon size={14}/> Report a hindrance</button>}
       </section>
     </div>
     {activeJob && <JobTracker key={activeJob} jobId={activeJob} onFinished={() => { setRefresh((r) => r + 1); onChanged?.(); }}/>}

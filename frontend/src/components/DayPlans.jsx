@@ -291,7 +291,8 @@ export function DayPlansPage({ user, initialPlan, onChanged }) {
                 title="Summary, risk analysis, timeline, work items and every daily target"><FileDown size={14}/> Report (PDF)</button>
               <button onClick={() => download(`/workplans/${plan.id}/tasks.csv`, `day-plan-${plan.id}.csv`).catch((e) => setError(e.message))}><Download size={14}/> CSV</button></span>
           </div>
-          {plan.meta?.summary && <div className="model-answer"><span className="eyebrow">SCOPE (READ FROM THE DPR)</span><p>{plan.meta.summary}</p></div>}
+          {plan.scope_points?.length > 0 && <div className="model-answer"><span className="eyebrow">SCOPE (READ FROM THE DPR)</span>
+            <ul className="scope-points">{plan.scope_points.map((point, i) => <li key={i}>{point}</li>)}</ul></div>}
           {plan.meta?.reason && <p className="notice">{plan.meta.reason}</p>}
           {manager && plan.status === 'draft' && <ApproveBar plan={plan} engineers={engineers} busy={busy} {...handlers}/>}
           {plan.notes?.length > 0 && <details className="advanced"><summary>{plan.notes.length} note(s) from reading and planning</summary>

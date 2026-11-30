@@ -14,13 +14,14 @@ import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 import networkx as nx
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app import db, quantities, schedules
-from app.db import Activity, AnalysisJob, Audit, PlanTask, Report, User, WorkPlan, utcnow
+from app.db import Activity, AnalysisJob, Audit, PlanTask, Project, ProjectMember, Report, User, WorkPlan, utcnow
 
 DEFAULT_WORKDAYS = 10            # an item with neither a duration nor an output rate
 MONTH_WEEKS = 52 / 12
@@ -48,13 +49,14 @@ def today() -> date:
 @dataclass(frozen=True)
 class Calendar:
     days_per_week: int = 6       # 5 = Mon-Fri, 6 = Mon-Sat (usual on Indian sites), 7 = every day
+    closed: frozenset = frozenset()   # holidays, monsoon stops and site closures of the project
 
     def __post_init__(self):
         if self.days_per_week not in (5, 6, 7):
             raise PlanError("Working days per week must be 5, 6 or 7")
 
     def is_workday(self, d: date) -> bool:
-        return d.weekday() < self.days_per_week
+        return d.weekday() < self.days_per_week and d not in self.closed
 
     def on_or_after(self, d: date) -> date:
         while not self.is_workday(d):
@@ -74,11 +76,33 @@ class Calendar:
     def count(self, start: date, end: date) -> int:
         """Working days in [start, end]."""
         full_weeks, rest = divmod((end - start).days + 1, 7) if end >= start else (0, 0)
-        return full_weeks * self.days_per_week + sum(self.is_workday(start + timedelta(days=full_weeks * 7 + i)) for i in range(rest))
+        weekly = full_weeks * self.days_per_week + sum((start + timedelta(days=full_weeks * 7 + i)).weekday() < self.days_per_week
+                                                       for i in range(rest))
+        return weekly - sum(1 for d in self.closed if start <= d <= end and d.weekday() < self.days_per_week)
 
     def to_workdays(self, value: float, unit: str | None) -> int:
         factor = {"weeks": self.days_per_week, "months": MONTH_WEEKS * self.days_per_week}.get(unit or "days", 1)
         return max(1, math.ceil(value * factor - 1e-9))
+
+
+def closed_days(project_id: Optional[int]) -> frozenset:
+    """Every non-working date of the project (holidays, seasons, closures)."""
+    if project_id is None or db.engine is None:
+        return frozenset()
+    from app.db import ProjectHoliday
+
+    days: set[date] = set()
+    with db.session() as s:
+        for h in s.scalars(select(ProjectHoliday).where(ProjectHoliday.project_id == project_id)):
+            d, end = date.fromisoformat(h.start_date), date.fromisoformat(h.end_date)
+            while d <= end:
+                days.add(d)
+                d += timedelta(days=1)
+    return frozenset(days)
+
+
+def project_calendar(project_id: Optional[int], days_per_week: int) -> Calendar:
+    return Calendar(int(days_per_week), closed_days(project_id))
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +173,12 @@ PRODUCTIVITY_NORMS: list[tuple[tuple[str, ...], str, float]] = [
     (("bituminous", "asphalt", "dbm", "sdbc", "premix"), "m3", 120),
     (("bituminous", "asphalt", "dbm", "bm", "bc"), "t", 250),
     (("pcc", "plain cement concrete", "lean concrete", "levelling course"), "m3", 30),
+    (("gabion",), "m3", 25),
+    (("gabion",), "m", 15),
+    (("breast wall", "retaining wall", "toe wall", "wing wall", "parapet", "reinforced earth", "re wall", "wall"), "m3", 10),
+    (("breast wall", "retaining wall", "toe wall", "wing wall", "parapet", "reinforced earth", "re wall", "wall"), "m", 12),
+    (("approach slab", "slab"), "m3", 20),
+    (("approach slab", "slab"), "m2", 40),
     (("rcc", "reinforced cement concrete", "concrete"), "m3", 25),
     (("reinforcement", "steel", "tmt", "rebar"), "t", 2),
     (("reinforcement", "steel", "tmt", "rebar"), "kg", 2000),
@@ -172,11 +202,28 @@ _NORM_PATTERNS = [(tuple(re.compile(r"(?<![a-z])" + re.escape(k)) for k in keys)
 
 def productivity_norm(name: str, unit: Optional[str]) -> Optional[float]:
     """Typical one-crew output per working day for this kind of work in this unit, or None."""
+    found = norm_for(name, unit)
+    return found[0] if found and found[1] == unit else None
+
+
+def norm_for(name: str, unit: Optional[str]) -> Optional[tuple[float, str]]:
+    """(output per day, norm unit) for this kind of work; the unit may differ but must convert (18.5 km -> m)."""
     text = name.lower()
+    convertible = None
     for patterns, norm_unit, output in _NORM_PATTERNS:
-        if unit == norm_unit and any(p.search(text) for p in patterns):
-            return output
-    return None
+        if not unit or not any(p.search(text) for p in patterns):
+            continue
+        if unit == norm_unit:
+            return output, norm_unit
+        if convertible is None and quantities.convert(1, unit, norm_unit) is not None:
+            convertible = (output, norm_unit)
+    return convertible
+
+
+# Work that belongs to preparing the DPR, not to building the project (seen in a real road DPR: traffic counts).
+_NOT_SITE_WORK = re.compile(r"\b(surveys?|investigations?|stud(y|ies)|analysis|traffic (volume )?counts?|volume counts?|"
+                            r"data collection|consultan\w*|feasibility|design of|preparation of)\b", re.I)
+_TIME_UNITS = {"day": "days", "days": "days", "week": "weeks", "weeks": "weeks", "month": "months", "months": "months"}
 
 
 _SEQUENCE_WORDS = re.compile(r"\b(after|following|on completion|upon completion|completion of|once|prior to|before|"
@@ -221,9 +268,23 @@ def items_from_dpr(extraction: dict[str, Any], cal: Calendar) -> tuple[list[dict
     (2) the stated duration, or (3) DEFAULT_WORKDAYS, flagged as assumed."""
     notes: list[str] = []
     items: list[dict[str, Any]] = []
+    left_out = [raw["name"] for raw in extraction.get("items", []) if _NOT_SITE_WORK.search(raw["name"])]
+    if left_out:
+        notes.append(f"Left out {len(left_out)} item(s) that are surveys or studies for preparing the DPR, not site work: "
+                     f"{', '.join(left_out[:8])}{' …' if len(left_out) > 8 else ''}. Add them in the editor if they are needed.")
     for raw in extraction.get("items", []):
         name = raw["name"]
+        if name in left_out:
+            continue
+        raw = dict(raw)
         unit = quantities.normalize_unit(raw.get("unit")) if raw.get("unit") else None
+        if unit in _TIME_UNITS and raw.get("quantity"):   # "7 days" is a duration, not a quantity of work
+            raw.setdefault("duration_value", None)
+            raw["duration_value"] = raw["duration_value"] or raw["quantity"]
+            raw["duration_unit"] = raw.get("duration_unit") or _TIME_UNITS[unit]
+            raw["quantity"], unit = None, None
+        if unit in ("%", "percent", "per cent", "lump sum", "ls", "l.s", "job"):
+            raw["quantity"], unit = None, None
         quantity = raw.get("quantity") if unit else None
         if raw.get("quantity") and not unit:
             notes.append(f"{name}: quantity {quantities.fmt(raw['quantity'])} has no recognised unit, so it is planned in % instead.")
@@ -236,9 +297,11 @@ def items_from_dpr(extraction: dict[str, Any], cal: Calendar) -> tuple[list[dict
                 notes.append(f"{name}: the stated duration ({stated} working days) differs from quantity ÷ daily output "
                              f"({from_rate} days); the daily output was used.")
             duration = from_rate
-        norm = productivity_norm(name, unit) if not duration and quantity else None
-        if norm:
-            duration = max(1, math.ceil(quantity / norm - 1e-9))
+        found = norm_for(name, unit) if not duration and quantity else None
+        norm = norm_unit = None
+        if found:
+            norm, norm_unit = found
+            duration = max(1, math.ceil(quantities.convert(quantity, unit, norm_unit) / norm - 1e-9))
             flags.append("duration_estimated")
         if not duration:
             duration = DEFAULT_WORKDAYS
@@ -248,7 +311,7 @@ def items_from_dpr(extraction: dict[str, Any], cal: Calendar) -> tuple[list[dict
                 "predecessors": [], "start_after": raw.get("start_after", []), "assignee": None, "flags": flags,
                 "evidence": raw.get("evidence", ""), "needs_review": bool(raw.get("needs_review"))}
         if norm:
-            item["norm"] = norm
+            item["norm"], item["norm_unit"] = norm, norm_unit
         item["rate"] = round(measure(item)[0] / duration, 4)
         items.append(item)
     for item in items:
@@ -394,7 +457,7 @@ def assess(items: list[dict[str, Any]], sched: dict[str, Any], tasks: list[dict[
             reasons.append(f"No duration or daily output in the DPR; {item['duration_days']} working days assumed")
         if "duration_estimated" in item.get("flags", []):
             score += 10
-            reasons.append(f"Duration estimated from a typical one-crew output of {quantities.fmt(item.get('norm'))} {unit}/day; "
+            reasons.append(f"Duration estimated from a typical one-crew output of {quantities.fmt(item.get('norm'))} {item.get('norm_unit') or unit}/day; "
                            "confirm the crews planned for it")
         if "sequence_assumed" in item.get("flags", []):
             score += 5
@@ -445,6 +508,11 @@ def assess(items: list[dict[str, Any]], sched: dict[str, Any], tasks: list[dict[
         "peak_days": [{"date": d, "activities": n} for d, n in sorted(per_day.items(), key=lambda x: (-x[1], x[0]))
                       if n >= peak_limit][:5],
     }
+    closed = sorted(d for d in cal.closed if start <= d <= finish and d.weekday() < cal.days_per_week)
+    if closed:   # holidays and closures that fall on what would be working days
+        summary["closed_days"] = len(closed)
+        checks.append({"level": "low", "text": f"{len(closed)} working day(s) in the plan period are holidays or site "
+                                               f"closures (first: {closed[0]:%d %b %Y}); no work is planned on them."})
     if completion_date:
         late = (finish - date.fromisoformat(completion_date)).days
         summary["completion_date"] = completion_date
@@ -495,40 +563,56 @@ def _task_rows(plan_id: int, tasks: list[dict[str, Any]]) -> list[PlanTask]:
     return [PlanTask(plan_id=plan_id, status="planned", **t) for t in tasks]
 
 
-def _engineers() -> list[str]:
+def _engineers(project_id: Optional[int] = None) -> list[str]:
+    """Engineers (all of them, or the ones on a project's team)."""
     with db.session() as s:
-        return list(s.scalars(select(User.username).where(User.role == "engineer").order_by(User.username)))
+        query = select(User.username).where(User.role == "engineer")
+        if project_id is not None:
+            query = query.join(ProjectMember, ProjectMember.username == User.username).where(ProjectMember.project_id == project_id)
+        return list(s.scalars(query.order_by(User.username)))
 
 
-def live() -> bool:
-    """True once a manager has approved any plan: the project then runs on real calendar dates."""
-    if db.engine is None:
+def _join_team(s, project_id: int, username: Optional[str], by: Optional[str]) -> None:
+    """Assigning someone to a project's work puts them on its team."""
+    if username and s.get(ProjectMember, (project_id, username)) is None:
+        s.add(ProjectMember(project_id=project_id, username=username, added_by=by, added_at=utcnow()))
+
+
+def live(project_id: Optional[int]) -> bool:
+    """True once a manager has approved a plan for the project: it then runs on real calendar dates."""
+    if db.engine is None or project_id is None:
         return False
     try:
         with db.session() as s:
-            return s.scalar(select(WorkPlan.id).where(WorkPlan.status.in_(LIVE_STATUSES)).limit(1)) is not None
+            return s.scalar(select(WorkPlan.id).where(WorkPlan.project_id == project_id,
+                                                      WorkPlan.status.in_(LIVE_STATUSES)).limit(1)) is not None
     except Exception:  # pragma: no cover - table missing in a very old database before init()
         return False
 
 
-def project_name() -> Optional[str]:
-    """Project name read from the DPR of the most recent approved plan."""
+def project_name(project_id: Optional[int]) -> Optional[str]:
     with db.session() as s:
-        for plan in s.scalars(select(WorkPlan).where(WorkPlan.status.in_(LIVE_STATUSES)).order_by(WorkPlan.id.desc())):
-            name = json.loads(plan.items_json).get("meta", {}).get("project_name")
-            if name:
-                return name
-    return None
+        project = s.get(Project, project_id) if project_id is not None else None
+        return project.name if project else None
 
 
-def _active_plan(s) -> Optional[WorkPlan]:
-    return s.scalar(select(WorkPlan).where(WorkPlan.status == "approved").order_by(WorkPlan.id.desc()).limit(1))
+def _plan_in(s, plan_id: int, project_id: Optional[int]) -> WorkPlan:
+    """The plan, if it belongs to the project (a plan of another project is 'not found', never shown)."""
+    plan = s.get(WorkPlan, plan_id)
+    if not plan or (project_id is not None and plan.project_id != project_id):
+        raise LookupError("Plan not found")
+    return plan
 
 
-def _valid_tasks(s, **filters) -> list[PlanTask]:
+def _active_plan(s, project_id: int) -> Optional[WorkPlan]:
+    return s.scalar(select(WorkPlan).where(WorkPlan.project_id == project_id, WorkPlan.status == "approved")
+                    .order_by(WorkPlan.id.desc()).limit(1))
+
+
+def _valid_tasks(s, project_id: int, **filters) -> list[PlanTask]:
     """Tasks engineers work to: approved (or superseded, for past days) plans, minus superseded future tasks."""
     query = (select(PlanTask).join(WorkPlan, WorkPlan.id == PlanTask.plan_id)
-             .where(WorkPlan.status.in_(LIVE_STATUSES), PlanTask.status == "planned"))
+             .where(WorkPlan.project_id == project_id, WorkPlan.status.in_(LIVE_STATUSES), PlanTask.status == "planned"))
     if "work_date" in filters:
         query = query.where(PlanTask.work_date == filters["work_date"])
     if "after" in filters:
@@ -545,31 +629,75 @@ def task_dict(t: PlanTask) -> dict[str, Any]:
             "assignee": t.assignee, "status": t.status, "carried_over": bool(t.carried_over)}
 
 
+# Sentences in a model summary that describe the document rather than the work ("no quantities are given …")
+_NOT_SCOPE = re.compile(r"does not (contain|provide|include|specify|list|describe)|do not (contain|specify|provide)|"
+                        r"\bno (\w+ ){0,3}(work items?|quantities|durations|daily outputs?|sequences?|construction)|"
+                        r"not (explicitly )?(stated|provided|listed|specified|quantified|described)|text provided|"
+                        r"executive summary|consultan|survey|investigation|traffic (volume|composition|counts?|variations?)|"
+                        r"\bare (also )?(presented|provided|given|shown)\b|"
+                        r"\bcount(s|ing)? (activities|stations?)|\bpcu\b|tollable|test data|soil characteri|design of", re.I)
+_SCOPE_LEAD = re.compile(r"^(the (document|dpr|report|text|section)|it|this (document|section|report))( also)? "
+                         r"(provides|describes|outlines|includes|covers|mentions|consists of|lists|presents|details)"
+                         r"( an?| the)?\s+", re.I)
+
+
+def scope_points(meta: dict[str, Any]) -> list[str]:
+    """The DPR scope as short points: the model's points, or its summary split into sentences, without
+    sentences about what the document lacks, without repeats, at most 8."""
+    raw = [str(p).strip() for p in meta.get("scope_points") or [] if str(p).strip()]
+    if not raw:
+        raw = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z(\"'])", meta.get("summary") or "") if s.strip()]
+    points, seen = [], set()
+    for point in raw:
+        if _NOT_SCOPE.search(point):
+            continue
+        point = _SCOPE_LEAD.sub("", point).strip()
+        point = point[:1].upper() + point[1:]
+        key = re.sub(r"[^a-z0-9]+", " ", point.lower()).strip()[:60]
+        if len(point) >= 12 and key not in seen:
+            seen.add(key)
+            points.append(point)
+    return points[:8]
+
+
 def plan_dict(plan: WorkPlan, tasks: Iterable[PlanTask] | None = None) -> dict[str, Any]:
     data = json.loads(plan.items_json)
-    out = {"id": plan.id, "kind": plan.kind, "status": plan.status, "title": plan.title, "source": plan.source,
+    risk = json.loads(plan.risk_json) if plan.risk_json else None
+    if risk and plan.kind == "baseline":   # a plan from a DPR is a new project: no "vs the approved plan" comparison
+        risk["summary"].pop("finish_change_days", None)
+        risk["summary"].pop("previous_finish", None)
+        risk["checks"] = [c for c in risk.get("checks", []) if not c["text"].startswith("The finish date moves")]
+    out = {"id": plan.id, "project_id": plan.project_id, "kind": plan.kind, "status": plan.status, "title": plan.title,
+           "source": plan.source,
            "job_id": plan.job_id, "based_on": plan.based_on, "start_date": plan.start_date, "finish_date": plan.finish_date,
            "days_per_week": plan.days_per_week, "created_by": plan.created_by, "created_at": plan.created_at,
            "approved_by": plan.approved_by, "approved_at": plan.approved_at,
            "items": [{**i, "plan_unit": measure(i)[1]} for i in data["items"]],
-           "meta": data.get("meta", {}), "risk": json.loads(plan.risk_json) if plan.risk_json else None,
+           "meta": data.get("meta", {}), "scope_points": scope_points(data.get("meta", {})), "risk": risk,
            "notes": json.loads(plan.notes_json) if plan.notes_json else []}
     if tasks is not None:
         out["tasks"] = [task_dict(t) for t in tasks]
     return out
 
 
-def _context(s, items: list[dict[str, Any]], cal: Calendar) -> dict[str, Any]:
+def _context(s, project_id: int, items: list[dict[str, Any]], cal: Calendar) -> dict[str, Any]:
     """Issues and achieved site output for items that already exist as activities."""
     ids = {i["id"] for i in items}
     issues: dict[str, list[str]] = defaultdict(list)
-    for r in s.scalars(select(Report).where(Report.status != "rejected", Report.activity_id.in_(ids)).order_by(Report.reporting_date)):
+    for r in s.scalars(select(Report).where(Report.project_id == project_id, Report.status != "rejected",
+                                            Report.activity_id.in_(ids)).order_by(Report.reporting_date)):
         if r.issue:
             issues[r.activity_id].append(r.issue)
+    from app import hindrances
+
+    for activity_id, texts in hindrances.open_issues(project_id).items():
+        if activity_id in ids:
+            issues[activity_id].extend(texts)
     pace: dict[str, float] = {}
     for item in items:
         tasks = list(s.scalars(select(PlanTask).join(WorkPlan, WorkPlan.id == PlanTask.plan_id).where(
-            WorkPlan.status.in_(LIVE_STATUSES), PlanTask.activity_id == item["id"]).order_by(PlanTask.work_date)))
+            WorkPlan.project_id == project_id, WorkPlan.status.in_(LIVE_STATUSES), PlanTask.activity_id == item["id"])
+            .order_by(PlanTask.work_date)))
         last = s.scalar(select(Report.reporting_date).where(Report.activity_id == item["id"], Report.status == "approved",
                                                            Report.plan_task_id.is_not(None))
                         .order_by(Report.reporting_date.desc()).limit(1))
@@ -593,20 +721,20 @@ def _evaluate(items, start: date, cal: Calendar, **risk_args) -> tuple[dict, lis
     return sched, tasks, risk
 
 
-def save_draft(kind: str, title: str, items: list[dict[str, Any]], start: date, cal: Calendar, *, source: str,
-               user: Optional[str], notes: list[str], meta: dict[str, Any], job_id: Optional[int] = None,
+def save_draft(project_id: int, kind: str, title: str, items: list[dict[str, Any]], start: date, cal: Calendar, *,
+               source: str, user: Optional[str], notes: list[str], meta: dict[str, Any], job_id: Optional[int] = None,
                model_risk: Optional[dict[str, dict]] = None) -> dict[str, Any]:
-    engineers = _engineers()
-    for item in items:   # never hand work to someone who was deleted or is no longer an engineer
+    engineers = _engineers(project_id)   # the project's own engineers
+    for item in items:   # never hand work to someone who was deleted or is no longer an engineer on the team
         if item.get("assignee") not in engineers:
             item["assignee"] = engineers[0] if len(engineers) == 1 else None
     with db.session() as s:
-        active = _active_plan(s)
-        context = _context(s, items, cal) if kind == "replan" else {}
+        active = _active_plan(s, project_id)
+        context = _context(s, project_id, items, cal) if kind == "replan" else {}
         sched, tasks, risk = _evaluate(items, start, cal, completion_date=meta.get("completion_date"),
-                                       previous_finish=active.finish_date if active else None,
+                                       previous_finish=active.finish_date if active and kind == "replan" else None,
                                        issues=context.get("issues"), pace=context.get("pace"), model_risk=model_risk)
-        plan = WorkPlan(kind=kind, status="draft", title=title[:200], source=source, job_id=job_id,
+        plan = WorkPlan(project_id=project_id, kind=kind, status="draft", title=title[:200], source=source, job_id=job_id,
                         based_on=active.id if active else None, start_date=sched["start"].isoformat(),
                         finish_date=sched["finish"].isoformat(), days_per_week=cal.days_per_week,
                         items_json=json.dumps({"items": items, "meta": meta}), risk_json=json.dumps(risk),
@@ -618,19 +746,18 @@ def save_draft(kind: str, title: str, items: list[dict[str, Any]], start: date, 
         return plan_dict(plan)
 
 
-def get_plan(plan_id: int, with_tasks: bool = True) -> dict[str, Any]:
+def get_plan(plan_id: int, with_tasks: bool = True, project_id: Optional[int] = None) -> dict[str, Any]:
     with db.session() as s:
-        plan = s.get(WorkPlan, plan_id)
-        if not plan:
-            raise LookupError("Plan not found")
+        plan = _plan_in(s, plan_id, project_id)
         tasks = s.scalars(select(PlanTask).where(PlanTask.plan_id == plan_id).order_by(PlanTask.work_date, PlanTask.activity_id)) \
             if with_tasks else None
         return plan_dict(plan, list(tasks) if tasks is not None else None)
 
 
-def list_plans() -> list[dict[str, Any]]:
+def list_plans(project_id: int) -> list[dict[str, Any]]:
     with db.session() as s:
-        plans = list(s.scalars(select(WorkPlan).where(WorkPlan.status != "discarded").order_by(WorkPlan.id.desc())))
+        plans = list(s.scalars(select(WorkPlan).where(WorkPlan.project_id == project_id, WorkPlan.status != "discarded")
+                               .order_by(WorkPlan.id.desc())))
         out = []
         for p in plans:
             d = plan_dict(p)
@@ -645,35 +772,52 @@ def list_plans() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Building plans
 # ---------------------------------------------------------------------------
-def avoid_id_clashes(items: list[dict[str, Any]], notes: list[str]) -> None:
-    """Every DPR numbers its items W01, W02 ... An ID that already belongs to a *different* activity gets the next free
-    number, so a second DPR never inherits another activity's progress. Same name = same activity (a revised DPR)."""
+def prefix_ids(items: list[dict[str, Any]], prefix: str) -> None:
+    """W01 -> NH13-W01: every project's activity IDs carry its code, so two projects never share an activity."""
+    if not prefix:
+        return
+    add = lambda value: value if str(value).startswith(prefix) else f"{prefix}{value}"   # noqa: E731
+    for item in items:
+        item["id"] = add(item["id"])
+        item["predecessors"] = [add(p) for p in item.get("predecessors", [])]
+
+
+def avoid_id_clashes(items: list[dict[str, Any]], notes: list[str], prefix: str = "",
+                     project_id: Optional[int] = None) -> None:
+    """Every DPR numbers its items W01, W02 ... An ID that already belongs to a *different* activity (or to another
+    project) gets the next free number, so a second DPR never inherits another activity's progress. Same name in the
+    same project = same activity (a revised DPR)."""
     with db.session() as s:
-        existing = {a.id: a.name for a in s.scalars(select(Activity))}
+        existing = {a.id: (a.name, a.project_id) for a in s.scalars(select(Activity))}
     taken = set(existing) | {i["id"] for i in items}
     mapping: dict[str, str] = {}
     for item in items:
-        if item["id"] in existing and _squash(existing[item["id"]]) != _squash(item["name"]):
+        found = existing.get(item["id"])
+        if found and (_squash(found[0]) != _squash(item["name"]) or found[1] != project_id):
             number = 1
-            while f"W{number:02d}" in taken:
+            while f"{prefix}W{number:02d}" in taken:
                 number += 1
-            mapping[item["id"]] = f"W{number:02d}"
+            mapping[item["id"]] = f"{prefix}W{number:02d}"
             taken.add(mapping[item["id"]])
     if not mapping:
         return
     for item in items:
         item["predecessors"] = [mapping.get(p, p) for p in item["predecessors"]]
         item["id"] = mapping.get(item["id"], item["id"])
-    notes.append("These IDs already belong to other activities in the schedule, so the new items were renumbered: "
+    notes.append("These IDs already belong to other activities, so the new items were renumbered: "
                  + ", ".join(f"{old} → {new}" for old, new in mapping.items()) + ".")
 
 
 def create_from_dpr(job: AnalysisJob, extraction: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
-    cal = Calendar(int(options.get("days_per_week") or 6))
+    with db.session() as s:
+        project = s.get(Project, job.project_id)
+        prefix, project_days = (project.id_prefix or "", project.days_per_week) if project else ("", None)
+    cal = project_calendar(job.project_id, int(options.get("days_per_week") or project_days or 6))
     items, notes = items_from_dpr(extraction, cal)
     if not items:
         raise PlanError("No work items were found in the DPR, so no plan was made.")
-    avoid_id_clashes(items, notes)
+    prefix_ids(items, prefix)
+    avoid_id_clashes(items, notes, prefix, job.project_id)
     if options.get("start_date"):
         start, start_source = date.fromisoformat(options["start_date"]), "upload form"
     elif extraction.get("start_date") and date.fromisoformat(extraction["start_date"]) >= today():
@@ -684,18 +828,18 @@ def create_from_dpr(job: AnalysisJob, extraction: dict[str, Any], options: dict[
                          "the plan starts on the next working day instead.")
         start, start_source = cal.after(today()), "next working day"
     meta = {"project_name": extraction.get("project_name"), "completion_date": extraction.get("completion_date"),
-            "summary": extraction.get("answer"), "start_source": start_source}
+            "summary": extraction.get("answer"), "scope_points": extraction.get("scope_points") or [],
+            "start_source": start_source}
     notes = notes + list(extraction.get("warnings", []))
-    return save_draft("baseline", f"Plan from {job.filename}", items, start, cal, source=job.filename, user=job.created_by,
-                      notes=notes, meta=meta, job_id=job.id)
+    title = re.sub(r"\s*\(\d+\)$", "", Path(job.filename).stem).strip() or job.filename   # "x DPR (1).pdf" -> "x DPR"
+    return save_draft(job.project_id, "baseline", f"Plan from {title}", items, start, cal, source=job.filename,
+                      user=job.created_by, notes=notes, meta=meta, job_id=job.id)
 
 
 def update_draft(plan_id: int, items: list[dict[str, Any]], start_date: Optional[str], days_per_week: Optional[int],
-                 user: str, model_risk: Optional[dict[str, dict]] = None) -> dict[str, Any]:
+                 user: str, model_risk: Optional[dict[str, dict]] = None, project_id: Optional[int] = None) -> dict[str, Any]:
     with db.session() as s:
-        plan = s.get(WorkPlan, plan_id)
-        if not plan:
-            raise LookupError("Plan not found")
+        plan = _plan_in(s, plan_id, project_id)
         if plan.status != "draft":
             raise PlanError("Only draft plans can be edited. Use re-plan to change an approved plan.")
         data = json.loads(plan.items_json)
@@ -705,12 +849,12 @@ def update_draft(plan_id: int, items: list[dict[str, Any]], start_date: Optional
             items = [{**by_id[i["id"]], "duration_days": i.get("duration_days"), "predecessors": i.get("predecessors", []),
                       "assignee": i.get("assignee")} for i in items if i.get("id") in by_id]
         cleaned = clean_items(items, old)   # keeps context fields such as done / behind / carried_over
-        cal = Calendar(int(days_per_week or plan.days_per_week))
+        cal = project_calendar(plan.project_id, int(days_per_week or plan.days_per_week))
         start = date.fromisoformat(start_date) if start_date else date.fromisoformat(plan.start_date)
-        active = _active_plan(s)
-        context = _context(s, cleaned, cal) if plan.kind == "replan" else {}
+        active = _active_plan(s, plan.project_id)
+        context = _context(s, plan.project_id, cleaned, cal) if plan.kind == "replan" else {}
         sched, tasks, risk = _evaluate(cleaned, start, cal, completion_date=data.get("meta", {}).get("completion_date"),
-                                       previous_finish=active.finish_date if active else None,
+                                       previous_finish=active.finish_date if active and plan.kind == "replan" else None,
                                        issues=context.get("issues"), pace=context.get("pace"), model_risk=model_risk)
         plan.items_json = json.dumps({"items": cleaned, "meta": {**data.get("meta", {}), "edited_by": user}})
         plan.risk_json = json.dumps(risk)
@@ -718,17 +862,18 @@ def update_draft(plan_id: int, items: list[dict[str, Any]], start_date: Optional
         plan.days_per_week = cal.days_per_week
         s.query(PlanTask).filter(PlanTask.plan_id == plan.id).delete()
         s.add_all(_task_rows(plan.id, tasks))
-        s.add(Audit(report_id=0, action="edit_plan", details=f"{user}; plan {plan.id} edited before approval", actor=user,
-                    created_at=utcnow()))
+        s.add(Audit(report_id=0, project_id=plan.project_id, action="edit_plan", actor=user, created_at=utcnow(),
+                    details=f"{user}; plan {plan.id} edited before approval"))
         s.commit()
     return get_plan(plan_id)
 
 
-def replan_items(s, from_date: date, cal: Calendar) -> tuple[list[dict[str, Any]], list[str]]:
-    """Remaining work of every unfinished activity, at the planned daily output, starting `from_date`."""
-    activities = list(s.scalars(select(Activity).order_by(Activity.id)))
+def replan_items(s, project_id: int, from_date: date, cal: Calendar) -> tuple[list[dict[str, Any]], list[str]]:
+    """Remaining work of every unfinished activity of the project, at the planned daily output, starting `from_date`."""
+    activities = list(s.scalars(select(Activity).where(Activity.project_id == project_id).order_by(Activity.id)))
     planned_tasks = list(s.scalars(select(PlanTask).join(WorkPlan, WorkPlan.id == PlanTask.plan_id)
-                                   .where(WorkPlan.status.in_(LIVE_STATUSES)).order_by(PlanTask.work_date)))
+                                   .where(WorkPlan.project_id == project_id, WorkPlan.status.in_(LIVE_STATUSES))
+                                   .order_by(PlanTask.work_date)))
     by_activity: dict[str, list[PlanTask]] = defaultdict(list)
     for t in planned_tasks:
         by_activity[t.activity_id].append(t)
@@ -769,36 +914,40 @@ def replan_items(s, from_date: date, cal: Calendar) -> tuple[list[dict[str, Any]
     return items, notes
 
 
-def replan(user: Optional[str], from_date: Optional[date] = None, reason: str = "Re-plan from approved progress",
-           model_risk: Optional[dict[str, dict]] = None) -> Optional[dict[str, Any]]:
-    """Build a draft plan for the remaining work. An older draft re-plan is replaced."""
+def replan(project_id: int, user: Optional[str], from_date: Optional[date] = None,
+           reason: str = "Re-plan from approved progress", model_risk: Optional[dict[str, dict]] = None) -> Optional[dict[str, Any]]:
+    """Build a draft plan for the project's remaining work. An older draft re-plan of the project is replaced."""
     with db.session() as s:
-        active = _active_plan(s)
-        cal = Calendar(active.days_per_week if active else 6)
+        active = _active_plan(s, project_id)
+        project = s.get(Project, project_id)
+        cal = project_calendar(project_id, active.days_per_week if active else (project.days_per_week if project else 6))
         start = cal.on_or_after(max(from_date or today(), today()))
-        reported = s.scalar(select(Report.reporting_date).where(Report.plan_task_id.is_not(None), Report.status != "rejected")
+        reported = s.scalar(select(Report.reporting_date).where(Report.project_id == project_id, Report.plan_task_id.is_not(None),
+                                                                Report.status != "rejected")
                             .order_by(Report.reporting_date.desc()).limit(1))
         if reported and reported >= start.isoformat():   # never re-plan a day that already has a day report
             start = cal.after(date.fromisoformat(reported))
-        items, notes = replan_items(s, start, cal)
-        for old in s.scalars(select(WorkPlan).where(WorkPlan.status == "draft", WorkPlan.kind == "replan")):
+        items, notes = replan_items(s, project_id, start, cal)
+        for old in s.scalars(select(WorkPlan).where(WorkPlan.project_id == project_id, WorkPlan.status == "draft",
+                                                    WorkPlan.kind == "replan")):
             old.status = "discarded"
             s.query(PlanTask).filter(PlanTask.plan_id == old.id).delete()
         s.commit()
         meta = json.loads(active.items_json).get("meta", {}) if active else {}
+        completion = meta.get("completion_date") or (project.completion_date if project else None)
     if not items:
         return None
-    return save_draft("replan", f"Re-plan from {start:%d %b %Y}", items, start, cal, source=reason, user=user,
-                      notes=notes, meta={"completion_date": meta.get("completion_date"),
+    return save_draft(project_id, "replan", f"Re-plan from {start:%d %b %Y}", items, start, cal, source=reason, user=user,
+                      notes=notes, meta={"completion_date": completion,
                                          "project_name": meta.get("project_name"), "reason": reason},
                       model_risk=model_risk)
 
 
-def approve(plan_id: int, user: str, replace_schedule: bool = True, default_assignee: Optional[str] = None) -> dict[str, Any]:
+def approve(plan_id: int, user: str, replace_schedule: bool = True, default_assignee: Optional[str] = None,
+            project_id: Optional[int] = None) -> dict[str, Any]:
     with db.session() as s:
-        plan = s.get(WorkPlan, plan_id)
-        if not plan:
-            raise LookupError("Plan not found")
+        plan = _plan_in(s, plan_id, project_id)
+        project_id = plan.project_id
         if plan.status != "draft":
             raise PlanError(f"This plan is already {plan.status}")
         items = json.loads(plan.items_json)["items"]
@@ -807,7 +956,8 @@ def approve(plan_id: int, user: str, replace_schedule: bool = True, default_assi
         if default_assignee and default_assignee not in engineers:
             raise PlanError(f"{default_assignee} is not an engineer")
         if plan.kind == "baseline":
-            clash = next(((i["id"], a.name) for i in items if (a := s.get(Activity, i["id"])) and _squash(a.name) != _squash(i["name"])), None)
+            clash = next(((i["id"], a.name) for i in items if (a := s.get(Activity, i["id"]))
+                          and (_squash(a.name) != _squash(i["name"]) or a.project_id != project_id)), None)
             if clash:
                 raise PlanError(f"{clash[0]} already exists in the schedule as '{clash[1]}'. Discard this draft and upload the "
                                 "DPR again so its items get new IDs.")
@@ -823,57 +973,89 @@ def approve(plan_id: int, user: str, replace_schedule: bool = True, default_assi
                          "wbs": item.get("category"), "total_quantity": item.get("total_quantity") or "",
                          "unit": item.get("unit") or ""})
         try:
-            cleaned = schedules.validate_rows(rows, None if replace_schedule else schedules.existing_links())
+            cleaned = schedules.validate_rows(rows, None if replace_schedule else schedules.existing_links(project_id))
         except ValueError as exc:
             raise PlanError(f"The plan cannot become the schedule: {exc}") from exc
-        imported = schedules.import_schedule(cleaned, f"Plan #{plan_id} ({plan.source})", user, keep_missing=not replace_schedule)
+        imported = schedules.import_schedule(cleaned, f"Plan #{plan_id} ({plan.source})", user,
+                                             keep_missing=not replace_schedule, project_id=project_id)
     with db.session() as s:
         plan = s.get(WorkPlan, plan_id)
-        for old in s.scalars(select(WorkPlan).where(WorkPlan.status == "approved", WorkPlan.id != plan_id)):
+        in_project = WorkPlan.project_id == project_id   # approving one project's plan never touches another project
+        for old in s.scalars(select(WorkPlan).where(in_project, WorkPlan.status == "approved", WorkPlan.id != plan_id)):
             old.status = "superseded"
-        live_plans = select(WorkPlan.id).where(WorkPlan.status.in_(LIVE_STATUSES), WorkPlan.id != plan_id)   # never drafts
+        live_plans = select(WorkPlan.id).where(in_project, WorkPlan.status.in_(LIVE_STATUSES), WorkPlan.id != plan_id)   # never drafts
         superseded = (s.query(PlanTask).filter(PlanTask.plan_id.in_(live_plans), PlanTask.status == "planned",
                                                PlanTask.work_date >= plan.start_date)
                       .update({PlanTask.status: "superseded"}, synchronize_session=False))
         s.query(PlanTask).filter(PlanTask.plan_id == plan_id, PlanTask.assignee.is_not(None),   # deleted / demoted people
                                  PlanTask.assignee.not_in(engineers)).update({PlanTask.assignee: None}, synchronize_session=False)
-        fallback = default_assignee or (engineers[0] if len(engineers) == 1 else None)
+        team = _engineers(project_id)
+        fallback = default_assignee or (team[0] if len(team) == 1 else None)
         if fallback:
             s.query(PlanTask).filter(PlanTask.plan_id == plan_id, PlanTask.assignee.is_(None)).update(
                 {PlanTask.assignee: fallback}, synchronize_session=False)
+        for person in set(s.scalars(select(PlanTask.assignee).where(PlanTask.plan_id == plan_id, PlanTask.assignee.is_not(None)))):
+            _join_team(s, project_id, person, user)   # whoever has work in the project is on its team
+        project = s.get(Project, project_id)
+        if project and plan.kind == "baseline":   # the first approved DPR plan fills in the project's dates
+            meta = json.loads(plan.items_json).get("meta", {})
+            project.start_date = project.start_date or plan.start_date
+            project.completion_date = project.completion_date or meta.get("completion_date")
         plan.status, plan.approved_by, plan.approved_at = "approved", user, utcnow()
-        s.add(Audit(report_id=0, action="approve_plan", actor=user, created_at=utcnow(),
+        s.add(Audit(report_id=0, project_id=project_id, action="approve_plan", actor=user, created_at=utcnow(),
                     details=f"{user}; {plan.kind} plan {plan.id} approved ({plan.start_date} → {plan.finish_date}); "
                             f"{superseded} future task(s) of older plans replaced"
                             + (f"; schedule: {imported['message']}" if imported else "")))
         s.commit()
     result = get_plan(plan_id)
     result["schedule_import"] = imported
+    _announce_plan(result, user)
     return result
 
 
-def discard(plan_id: int, user: str) -> None:
+def _announce_plan(plan: dict[str, Any], by: str) -> None:
+    """Tell each engineer what an approved plan gives them."""
+    from app import notify
+
+    code = project_code(plan["project_id"])
+    upcoming = [t for t in plan["tasks"] if t["status"] == "planned" and t["work_date"] >= today().isoformat() and t["assignee"]]
+    for person in sorted({t["assignee"] for t in upcoming}):
+        mine = [t for t in upcoming if t["assignee"] == person]
+        first = min(t["work_date"] for t in mine)
+        notify.send(plan["project_id"], [person], "plan_approved",
+                    f"{code}: {'re-plan' if plan['kind'] == 'replan' else 'day-wise plan'} approved — {len(mine)} task(s) for you",
+                    f"{len({t['activity_id'] for t in mine})} activit{'y' if len({t['activity_id'] for t in mine}) == 1 else 'ies'}, "
+                    f"first on {date.fromisoformat(first):%d %b %Y}. Approved by {by}.", f"My day?date={first}")
+
+
+def project_code(project_id: Optional[int]) -> str:
     with db.session() as s:
-        plan = s.get(WorkPlan, plan_id)
-        if not plan:
-            raise LookupError("Plan not found")
+        project = s.get(Project, project_id) if project_id is not None else None
+        return project.code if project else "InfraSight"
+
+
+def discard(plan_id: int, user: str, project_id: Optional[int] = None) -> None:
+    with db.session() as s:
+        plan = _plan_in(s, plan_id, project_id)
         if plan.status != "draft":
             raise PlanError("Only draft plans can be discarded")
         plan.status = "discarded"
         s.query(PlanTask).filter(PlanTask.plan_id == plan_id).delete()
-        s.add(Audit(report_id=0, action="discard_plan", details=f"{user}; draft plan {plan_id} discarded", actor=user,
-                    created_at=utcnow()))
+        s.add(Audit(report_id=0, project_id=plan.project_id, action="discard_plan", actor=user, created_at=utcnow(),
+                    details=f"{user}; draft plan {plan_id} discarded"))
         s.commit()
 
 
-def assign(plan_id: int, assignee: Optional[str], activity_id: Optional[str], user: str) -> dict[str, Any]:
-    """Assign an activity's (or every activity's) remaining tasks to an engineer."""
+def assign(plan_id: int, assignee: Optional[str], activity_id: Optional[str], user: str,
+           project_id: Optional[int] = None) -> dict[str, Any]:
+    """Assign an activity's (or every activity's) remaining tasks to an engineer, who joins the project's team."""
     if assignee and assignee not in _engineers():
         raise PlanError(f"{assignee} is not an engineer")
     with db.session() as s:
-        plan = s.get(WorkPlan, plan_id)
-        if not plan or plan.status in ("discarded",):
+        plan = _plan_in(s, plan_id, project_id)
+        if plan.status in ("discarded",):
             raise LookupError("Plan not found")
+        _join_team(s, plan.project_id, assignee, user)
         data = json.loads(plan.items_json)
         for item in data["items"]:
             if activity_id in (None, item["id"]):
@@ -894,19 +1076,28 @@ def assign(plan_id: int, assignee: Optional[str], activity_id: Optional[str], us
                     row["assignee"] = assignee
             risk["checks"] = [c for c in risk.get("checks", []) if "no engineer assigned" not in c["text"]]
             plan.risk_json = json.dumps(risk)
-        s.add(Audit(report_id=0, action="assign_plan", actor=user, created_at=utcnow(),
+        s.add(Audit(report_id=0, project_id=plan.project_id, action="assign_plan", actor=user, created_at=utcnow(),
                     details=f"{user}; plan {plan_id}: {activity_id or 'all activities'} → {assignee or 'unassigned'} ({changed} task(s))"))
         s.commit()
+        status, pid = plan.status, plan.project_id
+        names = {i["id"]: i["name"] for i in data["items"]}
+    if assignee and changed and status == "approved":   # drafts are not visible to engineers yet
+        from app import notify
+
+        notify.send(pid, [assignee], "assigned", f"{project_code(pid)}: you were given "
+                    + (f"{activity_id} {names.get(activity_id, '')}".strip() if activity_id else "every activity of the plan"),
+                    f"{changed} upcoming task(s), assigned by {user}.", "My day")
     return get_plan(plan_id)
 
 
 # ---------------------------------------------------------------------------
 # Planned progress from the baseline, deviations, the day view
 # ---------------------------------------------------------------------------
-def planned_percent(as_of: date) -> dict[str, float]:
-    """Baseline planned % per activity at `as_of` (the latest approved baseline plan)."""
+def planned_percent(project_id: int, as_of: date) -> dict[str, float]:
+    """Baseline planned % per activity at `as_of` (the project's latest approved baseline plan)."""
     with db.session() as s:
-        baseline = s.scalar(select(WorkPlan).where(WorkPlan.kind == "baseline", WorkPlan.status.in_(LIVE_STATUSES))
+        baseline = s.scalar(select(WorkPlan).where(WorkPlan.project_id == project_id, WorkPlan.kind == "baseline",
+                                                   WorkPlan.status.in_(LIVE_STATUSES))
                             .order_by(WorkPlan.id.desc()).limit(1))
         if not baseline:
             return {}
@@ -918,11 +1109,11 @@ def planned_percent(as_of: date) -> dict[str, float]:
         return out
 
 
-def deviations(upto: date) -> list[dict[str, Any]]:
+def deviations(project_id: int, upto: date) -> list[dict[str, Any]]:
     """Activities whose approved progress differs from the valid plan by more than half a day's target."""
     out = []
     with db.session() as s:
-        tasks = _valid_tasks(s)
+        tasks = _valid_tasks(s, project_id)
         by_activity: dict[str, list[PlanTask]] = defaultdict(list)
         for t in tasks:
             by_activity[t.activity_id].append(t)
@@ -947,36 +1138,39 @@ def deviations(upto: date) -> list[dict[str, Any]]:
     return out
 
 
-def _latest_confirmed_day() -> Optional[date]:
+def _latest_confirmed_day(project_id: int) -> Optional[date]:
     with db.session() as s:
-        value = s.scalar(select(Report.reporting_date).where(Report.status == "approved", Report.plan_task_id.is_not(None))
+        value = s.scalar(select(Report.reporting_date).where(Report.project_id == project_id, Report.status == "approved",
+                                                             Report.plan_task_id.is_not(None))
                          .order_by(Report.reporting_date.desc()).limit(1))
     return date.fromisoformat(value) if value else None
 
 
-def after_review(user: Optional[str], model_risk: Optional[dict[str, dict]] = None) -> Optional[dict[str, Any]]:
+def after_review(project_id: int, user: Optional[str], model_risk: Optional[dict[str, dict]] = None) -> Optional[dict[str, Any]]:
     """Called after a manager confirms day reports: if progress now differs from the plan, draft a re-plan."""
-    if not live():
+    if not live(project_id):
         return None
-    upto = _latest_confirmed_day()
+    upto = _latest_confirmed_day(project_id)
     if not upto:
         return None
     with db.session() as s:
-        waiting = len(list(s.scalars(select(Report.id).where(Report.status == "pending", Report.plan_verdict.is_not(None),
+        waiting = len(list(s.scalars(select(Report.id).where(Report.project_id == project_id, Report.status == "pending",
+                                                               Report.plan_verdict.is_not(None),
                                                                Report.reporting_date <= upto.isoformat()))))
     if waiting:
         return {"deviations": [], "plan": None, "waiting": waiting,
                 "message": f"{waiting} day-report item(s) up to {upto:%d %b %Y} still await review; the plan is "
                            "checked once they are confirmed."}
-    found = deviations(upto)
+    found = deviations(project_id, upto)
     if not found:
         return {"deviations": [], "plan": None,
                 "message": f"Confirmed progress matches the plan up to {upto:%d %b %Y}; no re-plan needed."}
     with db.session() as s:
-        active = _active_plan(s)
-        edited = next((p for p in s.scalars(select(WorkPlan).where(WorkPlan.status == "draft", WorkPlan.kind == "replan"))
+        active = _active_plan(s, project_id)
+        edited = next((p for p in s.scalars(select(WorkPlan).where(WorkPlan.project_id == project_id, WorkPlan.status == "draft",
+                                                                   WorkPlan.kind == "replan"))
                        if json.loads(p.items_json).get("meta", {}).get("edited_by")), None)
-    cal = Calendar(active.days_per_week if active else 6)
+    cal = project_calendar(project_id, active.days_per_week if active else 6)
     behind = sum(1 for d in found if d["difference"] < 0)
     reason = (f"{len(found)} activit{'y' if len(found) == 1 else 'ies'} differ from the plan after the "
               f"{upto:%d %b %Y} reports ({behind} behind, {len(found) - behind} ahead)")
@@ -984,7 +1178,12 @@ def after_review(user: Optional[str], model_risk: Optional[dict[str, dict]] = No
         return {"deviations": found, "plan": {"id": edited.id, "title": edited.title},
                 "message": f"{reason}. Your edited draft re-plan #{edited.id} was kept; use Re-plan now on Day plans to "
                            "rebuild it from the latest progress."}
-    plan = replan(user, cal.after(upto), reason, model_risk)
+    plan = replan(project_id, user, cal.after(upto), reason, model_risk)
+    if plan:
+        from app import notify
+
+        notify.send(project_id, notify.managers(project_id), "replan", f"{project_code(project_id)}: draft re-plan #{plan['id']} is ready",
+                    f"{reason}. Check it and approve it on Day plans.", f"Day plans?plan={plan['id']}")
     return {"deviations": found, "plan": {"id": plan["id"], "title": plan["title"]} if plan else None, "message": reason}
 
 
@@ -1013,19 +1212,30 @@ def task_status(s, tasks: list[PlanTask]) -> dict[int, dict[str, Any]]:
     return out
 
 
-def day_view(work_date: date, assignee: Optional[str]) -> dict[str, Any]:
+def day_view(project_id: int, work_date: date, assignee: Optional[str]) -> dict[str, Any]:
     with db.session() as s:
-        tasks = _valid_tasks(s, work_date=work_date.isoformat())
+        tasks = _valid_tasks(s, project_id, work_date=work_date.isoformat())
         states = task_status(s, tasks)
-        upcoming = Counter(t.work_date for t in _valid_tasks(s, after=work_date.isoformat())
+        upcoming = Counter(t.work_date for t in _valid_tasks(s, project_id, after=work_date.isoformat())
                            if assignee is None or t.assignee == assignee)
-        plan = _active_plan(s)
+        plan = _active_plan(s, project_id)
+        elsewhere = []   # an engineer's tasks today in their other projects
+        if assignee:
+            rows = s.execute(select(Project.id, Project.code, Project.name, func.count(PlanTask.id))
+                             .join(WorkPlan, WorkPlan.project_id == Project.id).join(PlanTask, PlanTask.plan_id == WorkPlan.id)
+                             .where(Project.id != project_id, WorkPlan.status.in_(LIVE_STATUSES), PlanTask.status == "planned",
+                                    PlanTask.work_date == work_date.isoformat(), PlanTask.assignee == assignee)
+                             .group_by(Project.id, Project.code, Project.name)).all()
+            elsewhere = [{"project_id": i, "code": c, "name": n, "tasks": k} for i, c, n, k in rows]
     rows = [{**task_dict(t), **states[t.id]} for t in tasks]
     mine = [r for r in rows if assignee is None or r["assignee"] == assignee]
     others = [r for r in rows if r not in mine]
+    from app import hindrances
+
     return {"date": work_date.isoformat(), "today": today().isoformat(), "live": plan is not None,
             "plan": {"id": plan.id, "title": plan.title, "finish_date": plan.finish_date} if plan else None,
-            "tasks": mine, "other_tasks": others,
+            "closed": hindrances.closure_on(project_id, work_date),
+            "tasks": mine, "other_tasks": others, "other_projects": elsewhere,
             "upcoming": [{"date": d, "tasks": n} for d, n in sorted(upcoming.items())[:6]],
             "summary": dict(Counter(r["state"] for r in mine))}
 
@@ -1065,7 +1275,8 @@ def _progress_before(s, task: PlanTask, activity: Activity, report: Report, work
     if later_approved is None:
         total = 100.0 if task.unit == "%" else activity.total_quantity
         return activity.actual / 100 * total if total else 0.0
-    first = _valid_tasks(s, activity_id=task.activity_id)   # what was done when the plan started
+    plan = s.get(WorkPlan, task.plan_id)
+    first = _valid_tasks(s, plan.project_id, activity_id=task.activity_id)   # what was done when the plan started
     return first[0].cumulative_target - first[0].target if first and first[0].unit == task.unit else 0.0
 
 
@@ -1076,7 +1287,7 @@ def verify_job(job_id: int, created: list[dict[str, Any]]) -> Optional[dict[str,
         work_date = job.work_date or next((c["reporting_date"] for c in created if c.get("reporting_date")), None)
         if not work_date:
             return None
-        tasks = _valid_tasks(s, work_date=work_date)
+        tasks = _valid_tasks(s, job.project_id, work_date=work_date)
         if not tasks:
             return {"work_date": work_date, "tasks": [], "unplanned": [], "summary": {},
                     "message": f"There is no approved plan for {date.fromisoformat(work_date):%d %b %Y}, so the report "

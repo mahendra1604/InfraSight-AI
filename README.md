@@ -47,6 +47,10 @@ Open http://localhost:5173 and sign in with a demo account shown on the login pa
 
 The first start migrates an existing `backend/infrasight.db` in place (new columns and tables, existing data kept). It also downloads the 90 MB matching model on the first analysis and trains the delay model on the first risk request (a few seconds).
 
+## Online for the whole team (free)
+
+The website and database can run in the cloud while the AI keeps running on the laptop. Uploads made while the laptop is off wait and are read when it is on again. See **[docs/deploy.md](docs/deploy.md)**: Render (website, free), Neon (PostgreSQL, free), and `worker.cmd` on the laptop (the AI reader). On one computer, `start.cmd` works as before.
+
 ## How the team works: roles and the day-wise plan
 
 ```
@@ -62,10 +66,46 @@ Manager uploads the DPR ──► AI reads the work items ──► code builds 
 
 | Role | Screens | What they do |
 |---|---|---|
-| **Site engineer** | My day, My reports, Overview | Sees only their own tasks and targets for the day; prints a **day sheet** (PDF with columns to fill in by hand) and a 7-day look-ahead; submits the day report as typed text, a photo of the filled sheet, a scan, PDF or Word file; sees how it compared with the plan. |
-| **Project manager** | Overview, Project DPR, Day plans, Report review, Site plans, Activities, Dependencies, Delay risk, Schedule, Audit trail | Uploads the Detailed Project Report (or a site daily progress report); reviews the draft plan and its risk analysis; edits durations, links and engineers; approves plans; confirms what the AI read. |
-| **Admin** | Everything the manager has, plus Users | Adds engineers and other accounts, changes roles, resets passwords. |
-| **Viewer** | Overview, Day plans, Activities, Dependencies, Delay risk, Schedule, Audit trail | Read-only. |
+| **Site engineer** | My day, My reports, Overview, Team | Picks the project they work on (if they are on more than one); sees only their own tasks and targets for the day; prints a **day sheet** (PDF with columns to fill in by hand) and a 7-day look-ahead; submits the day report as typed text, a photo of the filled sheet, a scan, PDF or Word file; sees how it compared with the plan. *My day* says when there is also work for them today in another project. |
+| **Project manager** | Projects, Overview, Project DPR, Day plans, Report review, Site plans, Activities, Dependencies, Delay risk, Schedule, Audit trail, Team | Creates projects; uploads each project's Detailed Project Report (or a site daily progress report); reviews the draft plan and its risk analysis; edits durations, links and engineers; approves plans; confirms what the AI read; builds the project team. Sees only the projects on whose team they are. |
+| **Admin** | Everything the manager has, plus Users | Sees every project. Adds engineers and other accounts, puts them on project teams, changes roles, resets passwords. |
+| **Viewer** | Projects, Overview, Day plans, Activities, Dependencies, Delay risk, Schedule, Audit trail, Team | Read-only, for the projects they are on. |
+
+### Projects
+
+The portal holds several projects at once, and every screen shows one of them: the project chosen in the sidebar's project switcher.
+
+- **One project at a time.** Plans, day sheets, reports, review, risk, schedule, exports and the audit trail all belong to the open project. A report can only match activities of its own project, and approving one project's plan never touches another project.
+- **Teams decide who sees what.** The admin sees every project. Everyone else sees only the projects whose team they are on (*Team* page, or *Users* → *Projects* when the account is created). An engineer given work in a plan joins that project's team automatically.
+- **Activity IDs carry the project code.** A DPR read into project `NH13` gives `NH13-W01`, `NH13-W02` …, and a schedule file imported into it gets the same prefix, so two projects never share an activity.
+- **New projects** come from *Projects* → *New project*, or straight from *Project DPR* → *A new project* when the DPR is for a project that is not in the portal yet.
+### Site office features (v0.7)
+
+- **Notifications.** The bell in the header lists what each person has to act on, from every project they are on:
+  - a draft plan is ready;
+  - a plan was approved (with the engineer's own tasks);
+  - you were assigned work;
+  - a day report arrived, or yours was reviewed;
+  - a draft re-plan is ready;
+  - a hindrance was reported;
+  - you were added to a team.
+
+  Clicking a message opens that project and screen.
+- **Day-report board and reminders.** The Overview shows who has sent today's day report and who has not, with the plan check of each. Managers can remind one engineer or everyone missing. After 18:00 (`REMINDER_HOUR`) everyone still missing gets one automatic reminder.
+- **Hindrance register.** Engineers report what stopped or slowed the work: land, utilities, drawings, rain, material, labour, equipment, payment, clearances, agitation. Each entry records who it is attributable to (client, contractor, third party, force majeure), from when to when, and whether work stopped or slowed.
+  - The register counts working days lost per party and an extension-of-time indicator: days stopped, not because of the contractor, on the whole site or the critical path.
+  - Open hindrances feed the plan risk analysis, the re-plan and the delay model.
+  - Report review offers *Log as hindrance* for any issue a day report mentions.
+  - CSV export.
+- **Working calendar per project.** Holidays, non-working seasons (monsoon) and site closures are skipped by every plan and re-plan (*Team* page). *Add national holidays* adds Republic Day, Independence Day and Gandhi Jayanti; movable festivals are entered by the manager. A holiday added after approval is flagged until a re-plan moves the work.
+- **Weighted progress and the S-curve.** Project progress is weighted by planned working days, or by weights a manager enters per activity (for example BOQ amounts) on *Activities*. The Overview shows planned vs actual cumulative progress over time, SPI and a straight-line forecast finish, with a table view.
+- **Weekly client report (PDF).** Progress and the S-curve, activity progress with this week's change, work confirmed this week, day reports received, hindrances, delay risk, next week's plan and site photos. Overview → *Weekly report (PDF)*.
+- **Site photos.** Photos are filed under a day and an activity from My day (the phone camera opens directly), or from the Photos page.
+  - The phone's own time and GPS position are kept, and a photo taken on another day is marked.
+  - Report review shows the photos of the activity and day being reviewed.
+- **Works on site with poor signal.** The app can be installed on a phone (manifest and service worker; needs https, or localhost). My day keeps the last copy of each day it showed. A day report or photos sent without a connection wait on the device and go out automatically when it is back. To try it from a phone on the same Wi-Fi, run the frontend with `npm.cmd run dev -- --host`. Over plain http on a LAN address, the outbox and saved days work, but installing needs https.
+
+- **Existing data was moved into projects** on the first start of v0.6: each plan read from a DPR became its own project; everything else went to the *Riverside Infrastructure (demo)* project. The API takes the project from the `X-Project-Id` header (or `?project=`).
 
 What the AI does and what the code does are kept apart so every number can be checked:
 
@@ -75,12 +115,12 @@ What the AI does and what the code does are kept apart so every number can be ch
 
 ## Try the complete flow
 
-1. Sign in as **manager** → **Project DPR** → *Detailed Project Report* → upload `data/samples/sample_dpr.txt` (or paste text). The model reads 9 work items; InfraSight builds a draft plan with dates, daily targets and a risk analysis.
+1. Sign in as **manager** → **Project DPR** → *Detailed Project Report* → choose *A new project* and name it (for example *Ring Road Package 2*), then upload `data/samples/sample_dpr.txt` (or paste text). The project is created and opened; the model reads 9 work items; InfraSight builds a draft plan with dates, daily targets and a risk analysis.
 2. **Day plans** → check the risk analysis (critical path, assumed durations, busiest days, finish vs the DPR completion date), edit a duration or an engineer, *Save and recalculate*, then **Approve plan**. The activities become the project schedule.
 3. Sign in as **engineer** → **My day** shows today's tasks and targets. Write the day report (or *Start from my task list*, or attach `data/samples/sample_day_report.txt`) → *Submit day report*. The AI reads it and InfraSight shows the plan check per task.
 4. Back as **manager** → **Report review** → *Approve all that match the plan*, then decide the rest one by one. When confirmed progress is off the plan, a **draft re-plan** appears (shortfalls carried over, finish date change, the site's achieved output vs the plan) → approve it on **Day plans**. No DPR yet? *Re-plan now* plans the remaining work of the current schedule.
 5. **Project DPR** → *Site daily progress report* checks a whole-site report against the day's plan; *Approve all values and re-plan* does both steps at once.
-6. Sign in as **admin** → **Users** → add a second engineer, then assign activities to them on **Day plans**.
+6. Sign in as **admin** → **Users** → add a second engineer and tick the project, then assign activities to them on **Day plans**. Switch projects in the sidebar: each one shows only its own plans and reports, and the **Projects** page lists them all with what needs attention in each.
 7. **Printed plans (PDF)**. The labels are in English, with Hindi or Telugu underneath if you pick one of those languages.
    - **My day** → *Day sheet (PDF)*: the day's tasks and targets, empty *Done today* and *Remarks* columns to fill in by hand, watch-outs, the next days and signature lines.
    - **My day** → *Next 7 days (PDF)*: the look-ahead.
@@ -101,9 +141,11 @@ The earlier single-report flow still works:
 
 | Module (report) | Implementation | Status |
 |---|---|---|
-| User management | JWT login, 4 roles with their own screens, admin user management (add, role, password reset, delete), reviewer identity in the audit trail | ✅ |
+| User management | JWT login, 4 roles with their own screens, admin user management (add, role, password reset, delete), project teams (who can open which project), reviewer identity in the audit trail | ✅ |
+| Site office (v0.7) | Notifications and day-report reminders, reporting board, hindrance register with extension-of-time indicator, per-project holiday calendar, weighted progress and S-curve, weekly client PDF, site photos with EXIF time/GPS, installable offline-friendly engineer view | ✅ |
+| Projects | Several projects in one portal; project switcher; portfolio page; teams; every API call scoped to one project (`X-Project-Id`); activity IDs prefixed with the project code; automatic move of older data into projects | ✅ |
 | Day-wise planning | DPR → work items (LLM) → durations, sequence, CPM dates and daily targets (code) → plan risk analysis → manager approval → engineer day reports checked against the day's targets → automatic draft re-plan | ✅ |
-| Schedule management | CSV/XLSX import, P6/MS Project header mapping, multiple predecessors, baseline versions | ✅ (single project) |
+| Schedule management | CSV/XLSX import per project, P6/MS Project header mapping, multiple predecessors, baseline versions | ✅ |
 | Report management | Upload txt/docx/pdf/png/jpg/webp/tiff/bmp, stored by SHA-256, background jobs, duplicate detection | ✅ |
 | OCR processing | RapidOCR (PaddleOCR models, ONNX Runtime) for scans and scanned PDF pages | ✅ |
 | NLP processing | Ollama `qwen3:4b-instruct` (text/OCR) and `qwen3-vl:4b-instruct` (photos), JSON-schema output, validation, retry | ✅ |
@@ -112,7 +154,7 @@ The earlier single-report flow still works:
 | Site plans (drawings) | Vision + OCR reads printed dimensions; code computes the quantity take-off; apply quantities to activities; draft schedule CSV | ✅ |
 | Dependency analysis | NetworkX DAG, CPM (ES/EF/LS/LF, float), critical path, bottlenecks, downstream impact simulation | ✅ (FS links) |
 | Delay prediction / Risk | XGBoost classifier + regressor, per-prediction factors, risk score | ✅ (synthetic training data) |
-| Dashboard | React app (13 screens, shown per role), one design system (dark/light), shared 3D background world, fully animated (Motion) · **3D site model** ("digital twin lite") and **3D dependency graph** (React Three Fiber) · Power BI via `v_activity_progress`, `v_report_pipeline`, `v_risk` views and CSV exports | ✅ / Power BI file to build |
+| Dashboard | React app (17 screens, shown per role), one design system (dark/light), shared 3D background world, fully animated (Motion) · **3D site model** ("digital twin lite") and **3D dependency graph** (React Three Fiber) · Power BI via `v_activity_progress`, `v_report_pipeline`, `v_risk` views and CSV exports | ✅ / Power BI file to build |
 | Audit trail | Reviewer, time, model, match method/score, corrections, notes | ✅ |
 | Big data | Spark SQL batch KPI job with throughput test (`pipelines/`) | ✅ (local mode) |
 | Report generation | Excel project report (summary, activities, risk, reports, audit). PDF day sheets, look-aheads and day-wise plan reports in English, English + Hindi or English + Telugu, printed by headless Edge/Chrome. | ✅ |
@@ -141,7 +183,8 @@ All measured on a CPU-only laptop (Ryzen 5 5600H, 16 GB RAM):
 
 ```powershell
 cd backend
-..\.venv\Scripts\python.exe -m pytest            # 144 unit + API tests (LLM mocked), ~1-3 min
+..\.venv\Scripts\python.exe -m pytest            # 166 unit + API tests (LLM mocked), ~1-3 min (longer on battery)
+$env:TEST_DATABASE_URL = "postgresql://USER:PASSWORD@HOST/postgres"   # optional: run them on PostgreSQL (one database per test)
 ..\.venv\Scripts\python.exe -m pytest -m live    # 3 tests with the real Ollama models, ~8 min
 cd ..\frontend
 npm.cmd run build

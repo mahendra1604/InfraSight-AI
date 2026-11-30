@@ -80,7 +80,9 @@ function DprResult({ result, onOpenPlan }) {
   const ex = result.extraction || {};
   const plan = result.plan;
   return <>
-    {ex.answer && <div className="model-answer"><span className="eyebrow">MODEL SUMMARY</span><p>{ex.answer}</p></div>}
+    {result.scope_points?.length > 0 ? <div className="model-answer"><span className="eyebrow">SCOPE (READ FROM THE DPR)</span>
+      <ul className="scope-points">{result.scope_points.map((point, i) => <li key={i}>{point}</li>)}</ul></div>
+      : ex.answer ? <div className="model-answer"><span className="eyebrow">MODEL SUMMARY</span><p>{ex.answer}</p></div> : null}
     <h3 className="sub">Work items read from the DPR ({ex.items?.length || 0})</h3>
     {ex.items?.length ? <div className="table-scroll"><table>
       <thead><tr><th>Work item</th><th>Category</th><th>Quantity</th><th>Duration / output</th><th>Starts after</th></tr></thead>

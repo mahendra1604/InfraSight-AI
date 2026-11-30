@@ -1,0 +1,22 @@
+# Render blueprint: New → Blueprint → pick this repository. Free plan: 512 MB, sleeps after 15 min without visits.
+# The database is a free Neon PostgreSQL (DATABASE_URL); the AI reader is the laptop (WORKER_KEY in its .env too).
+services:
+  - type: web
+    name: infrasight
+    runtime: docker
+    plan: free
+    dockerfilePath: ./deploy/server.Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL          # postgresql+psycopg://USER:PASSWORD@HOST/DBNAME?sslmode=require (from Neon)
+        sync: false
+      - key: ADMIN_PASSWORD        # replaces the admin's demo password on the first start
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WORKER_KEY            # copy this value into the laptop's .env
+        generateValue: true
+      - key: REMINDER_HOUR
+        value: "18"

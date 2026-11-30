@@ -9,7 +9,8 @@ const ROLES = [
   ['admin', 'Admin', 'Everything, plus user management'],
 ];
 
-export function UsersPage({ user }) {
+export function UsersPage({ user, projects = [] }) {
+  const codes = Object.fromEntries(projects.map((p) => [p.id, p.code]));
   const [users, setUsers] = useState([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -27,16 +28,19 @@ export function UsersPage({ user }) {
 
   return <div className="review-grid">
     <section className="panel">
-      <div className="section-title"><h2>People on this project</h2><span className="muted">{users.length} account(s)</span></div>
+      <div className="section-title"><h2>Everyone who can sign in</h2><span className="muted">{users.length} account(s)</span></div>
       {error && <div className="error" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
-      <div className="table-scroll"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th/></tr></thead>
+      <div className="table-scroll"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Projects</th><th/></tr></thead>
         <tbody>{users.map((u) => <tr key={u.username}>
           <td>{u.display_name}{u.username === user.username ? <small className="muted"> (you)</small> : null}</td>
           <td>{u.username}</td>
           <td><select value={u.role} disabled={busy || u.username === user.username}
             onChange={(e) => act(() => request(`/users/${u.username}`, patch({ role: e.target.value })), (r) => `${u.display_name} is now ${r.role}. ${r.note || ''}`)}>
             {ROLES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></td>
+          <td>{u.role === 'admin' ? <span className="muted">All</span> : u.projects?.length
+            ? <span className="code-list">{u.projects.map((id) => <span key={id} className="code">{codes[id] || `#${id}`}</span>)}</span>
+            : <span className="pill warning">None</span>}</td>
           <td className="row-actions">
             {resetFor === u.username ? <form onSubmit={(e) => { e.preventDefault(); act(() => request(`/users/${u.username}`, patch({ password })), `Password reset for ${u.display_name}.`).then((r) => { if (r) { setResetFor(null); setPassword(''); } }); }}>
               <input type="password" minLength={6} required value={password} placeholder="New password" onChange={(e) => setPassword(e.target.value)}/>
@@ -46,20 +50,25 @@ export function UsersPage({ user }) {
               && act(() => request(`/users/${u.username}`, { method: 'DELETE' }), (r) => `${u.display_name} deleted; ${r.unassigned_tasks} upcoming task(s) unassigned.`)}><Trash2 size={14}/></button>}
           </td>
         </tr>)}</tbody></table></div>
-      <p className="footnote">Role changes and deletions apply immediately, even for someone who is signed in. Every change is recorded in the audit trail.</p>
+      <p className="footnote">Role changes and deletions apply immediately, even for someone who is signed in. Manage who works on a project from its Team page. Every change is recorded in the audit trail.</p>
     </section>
     <section className="panel">
       <span className="eyebrow"><UserPlus size={11}/> NEW ACCOUNT</span><h2>Add a person</h2>
       <form onSubmit={(e) => {
         e.preventDefault();
         const form = e.currentTarget;
-        const f = Object.fromEntries(new FormData(form));
+        const data = new FormData(form);
+        const f = { ...Object.fromEntries(data), project_ids: data.getAll('project_ids').map(Number) };
         act(() => request('/users', post(f)), `${f.display_name} can now sign in as ${f.username}.`).then((r) => r && form.reset());
       }}>
         <label>Full name<input name="display_name" required maxLength={80} placeholder="e.g. Priya Sharma"/></label>
         <label>Username<input name="username" required pattern="[a-z0-9._\-]{3,40}" title="3–40 lower-case letters, digits, dot, dash or underscore" placeholder="e.g. priya.s"/></label>
         <label>Role<select name="role" defaultValue="engineer">{ROLES.map(([value, label, hint]) => <option key={value} value={value}>{label}: {hint}</option>)}</select></label>
         <label>Temporary password<input name="password" type="password" required minLength={6}/></label>
+        {projects.length > 0 && <fieldset className="project-checks"><legend>Projects</legend>
+          {projects.map((p) => <label key={p.id} className="check"><input type="checkbox" name="project_ids" value={p.id}/> {p.code} · {p.name}</label>)}
+          <small className="muted">Not needed for admins (they see every project). Engineers also join a project when given work in its plan.</small>
+        </fieldset>}
         <button className="primary" disabled={busy}><UserPlus size={15}/> Create account</button>
       </form>
     </section>

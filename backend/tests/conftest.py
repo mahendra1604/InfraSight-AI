@@ -1,3 +1,6 @@
+import os
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -16,11 +19,29 @@ def app_env(tmp_path, monkeypatch, model_dir):
     monkeypatch.setenv("JWT_SECRET", "test-secret-that-is-at-least-32-bytes-long")
     monkeypatch.setenv("MODEL_DIR", str(model_dir))
     monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("REMINDER_HOUR", "off")
     from app import db
 
-    db.configure(f"sqlite:///{(tmp_path / 'test.db').as_posix()}")
-    yield db
-    db.engine.dispose()
+    server = os.getenv("TEST_DATABASE_URL")   # e.g. postgresql+psycopg://user:pass@host/postgres: one database per test
+    if not server:
+        db.configure(f"sqlite:///{(tmp_path / 'test.db').as_posix()}")
+        yield db
+        db.engine.dispose()
+        return
+    from sqlalchemy import create_engine, text
+
+    name = f"infrasight_test_{uuid.uuid4().hex[:12]}"
+    admin = create_engine(server, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f'CREATE DATABASE "{name}"'))
+    db.configure(server.rsplit("/", 1)[0] + f"/{name}" + (("?" + server.split("?", 1)[1]) if "?" in server else ""))
+    try:
+        yield db
+    finally:
+        db.engine.dispose()
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
 
 
 def _login(client, username, password):

@@ -40,13 +40,13 @@ DELAY_THRESHOLD_DAYS = 2.0
 DEMO_AS_OF = "2026-10-01"
 
 
-def as_of_date() -> date:
-    """PROJECT_AS_OF if set; today once a manager has approved a day-wise plan; otherwise the demo date."""
+def as_of_date(project_id: int | None = None) -> date:
+    """PROJECT_AS_OF if set; today once a manager has approved a day-wise plan for the project; otherwise the demo date."""
     if os.getenv("PROJECT_AS_OF"):
         return date.fromisoformat(os.environ["PROJECT_AS_OF"])
     from app import planning   # late import: planning -> db, no cycle
 
-    return planning.today() if planning.live() else date.fromisoformat(DEMO_AS_OF)
+    return planning.today() if planning.live(project_id) else date.fromisoformat(DEMO_AS_OF)
 
 
 # ---------------------------------------------------------------------------
@@ -166,9 +166,10 @@ def load() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Live features and predictions
 # ---------------------------------------------------------------------------
-def build_features(nodes: list[dict[str, Any]], activities: dict[str, Any], issues: dict[str, list[str]]) -> np.ndarray:
+def build_features(nodes: list[dict[str, Any]], activities: dict[str, Any], issues: dict[str, list[str]],
+                   as_of: date | None = None) -> np.ndarray:
     """nodes: output of analysis.dependency_analysis()['nodes']."""
-    today = as_of_date()
+    today = as_of or as_of_date()
     by_id = {n["id"]: n for n in nodes}
     rows = []
     for node in nodes:
@@ -199,11 +200,13 @@ def _contributions(clf, X: np.ndarray) -> np.ndarray | None:
         return None
 
 
-def predict(nodes: list[dict[str, Any]], activities: dict[str, Any], issues: dict[str, list[str]]) -> dict[str, Any]:
+def predict(nodes: list[dict[str, Any]], activities: dict[str, Any], issues: dict[str, list[str]],
+            as_of: date | None = None) -> dict[str, Any]:
     model = load()
+    as_of = as_of or as_of_date()
     if not nodes:
         return {"model": model["meta"], "predictions": []}
-    X = build_features(nodes, activities, issues)
+    X = build_features(nodes, activities, issues, as_of)
     proba = model["clf"].predict_proba(X)[:, 1]
     days = np.maximum(model["reg"].predict(X), 0)
     contribs = _contributions(model["clf"], X)
@@ -228,7 +231,7 @@ def predict(nodes: list[dict[str, Any]], activities: dict[str, Any], issues: dic
             "factors": factors, "features": {f: round(float(X[i, j]), 2) for j, f in enumerate(FEATURES)},
         })
     out.sort(key=lambda r: r["risk_score"], reverse=True)
-    return {"model": model["meta"], "as_of": as_of_date().isoformat(), "predictions": out, "risk_formula": RISK_FORMULA,
+    return {"model": model["meta"], "as_of": as_of.isoformat(), "predictions": out, "risk_formula": RISK_FORMULA,
             "note": "Trained on synthetic data until real project history is available. Use as decision support, not as fact."}
 
 

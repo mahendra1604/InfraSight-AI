@@ -1,0 +1,16 @@
+**/node_modules
+**/.venv
+**/__pycache__
+**/.pytest*
+frontend/dist
+backend/uploads
+backend/backups
+backend/*.db
+backend/.secret_key
+data/samples/real
+ml/models
+ml/data
+outputs
+*.docx
+.env
+.git

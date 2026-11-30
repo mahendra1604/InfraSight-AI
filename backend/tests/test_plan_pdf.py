@@ -23,15 +23,15 @@ def test_day_sheet_has_targets_hand_fill_columns_code_and_translations(client, l
     reading = dpr()
     reading["items"][4]["name"] = "Kerb <script>alert(1)</script> stones"
     plan = approved_plan(client, manager, reading)
-    html = plan_pdf.day_sheets_html(date(2026, 11, 24), "engineer", "te")
+    html = plan_pdf.day_sheets_html(plan["project_id"], date(2026, 11, 24), "engineer", "te")
     assert f"IS-{plan['id']}-20261124-engineer" in html
     assert "Done today" in html and "ఈరోజు చేసిన పని" in html and "Remarks" in html
     assert "1,000 m²" in html and "10%" in html                       # site clearing and kerbs targets
     assert "&lt;script&gt;" in html and "<script>" not in html           # DPR text cannot inject markup
     assert "W02" in html and "25 Nov 2026" in html                       # next days
-    assert "आज किया गया कार्य" in plan_pdf.day_sheets_html(date(2026, 11, 24), "engineer", "hi")
+    assert "आज किया गया कार्य" in plan_pdf.day_sheets_html(plan["project_id"], date(2026, 11, 24), "engineer", "hi")
     with pytest.raises(ValueError):
-        plan_pdf.day_sheets_html(date(2026, 11, 24), "engineer", "fr")
+        plan_pdf.day_sheets_html(plan["project_id"], date(2026, 11, 24), "engineer", "fr")
 
 
 def test_manager_prints_one_sheet_per_engineer(client, login, clock):
@@ -41,16 +41,16 @@ def test_manager_prints_one_sheet_per_engineer(client, login, clock):
     client.post(f"/api/workplans/{plan['id']}/assign", json={"assignee": "ravi", "activity_id": "W05"}, headers=manager)
     client.post(f"/api/workplans/{plan['id']}/assign", json={"assignee": "engineer", "activity_id": "W01"}, headers=manager)
     client.post(f"/api/workplans/{plan['id']}/approve", json={}, headers=manager)
-    html = plan_pdf.day_sheets_html(date(2026, 11, 24), None, "en")
+    html = plan_pdf.day_sheets_html(plan["project_id"], date(2026, 11, 24), None, "en")
     assert html.count('class="page"') == 2 and "IS-" in html and "-ravi" in html and "-engineer" in html
-    empty = plan_pdf.day_sheets_html(date(2026, 11, 29), "engineer", "en")          # a Sunday
+    empty = plan_pdf.day_sheets_html(plan["project_id"], date(2026, 11, 29), "engineer", "en")          # a Sunday
     assert "No tasks are planned for this day." in empty
 
 
 def test_lookahead_and_plan_report_content(client, login, clock):
     manager = login(client, "manager", "manager123")
     plan = approved_plan(client, manager)
-    ahead = plan_pdf.lookahead_html(date(2026, 11, 24), 7, "engineer", "en")
+    ahead = plan_pdf.lookahead_html(plan["project_id"], date(2026, 11, 24), 7, "engineer", "en")
     assert "Tuesday, 24 Nov 2026" in ahead and "Monday, 30 Nov 2026" in ahead and "critical path" in ahead
     report = plan_pdf.plan_report_html(plan["id"], "en")
     assert "Day-wise plan report" in report and "Ring Road Package 2" in report and "Risk by activity" in report
